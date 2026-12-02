@@ -1717,10 +1717,12 @@ class MapWindow:
                             label = cf.name or cf.prefix or "闪光奇波"
                             if cf.shiny and "闪" not in label:
                                 label = f"{label}（闪光）"
+                            logging.info("已自动记录特殊奇波：%s (%s %.0f,%.0f)", label, reg, cx, cy)
                             self.status.set(f"已自动记录特殊奇波：{label}")
                         elif action[0] == "upgrade":
                             cid, cf = action[1], action[2]
                             if self.sweep.update_catch(cid, name=cf.name, prefix=cf.prefix, shiny=cf.shiny):
+                                logging.info("已更新特殊奇波记录：%s (shiny=%s)", cf.name or cf.prefix, cf.shiny)
                                 self.on_sweep_changed()
                 elif event == "catch_clear":
                     self.catch_monitor.reset()

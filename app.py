@@ -219,8 +219,8 @@ class LiveWorker:
             display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
             if self.sweep_active.is_set():
-                if frame is None and capture_state == "小地图不可见" and start >= next_catch_check:
-                    next_catch_check = start + 0.8
+                if not located and capture_state not in ("未找到游戏", "抓屏失败") and start >= next_catch_check:
+                    next_catch_check = start + 0.6
                     full_frame = capture.grab_client()
                     if full_frame is not None:
                         catch_result = analyze_catch_frame(full_frame)
@@ -230,7 +230,7 @@ class LiveWorker:
                         elif catch_screen_active:
                             catch_screen_active = False
                             self.events.put(("catch_clear", None))
-                elif frame is not None and catch_screen_active:
+                elif located and catch_screen_active:
                     catch_screen_active = False
                     self.events.put(("catch_clear", None))
             elif catch_screen_active:

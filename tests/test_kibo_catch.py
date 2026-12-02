@@ -3,11 +3,18 @@ import unittest
 import cv2
 import numpy as np
 
-from bsm.kibo_catch import CatchFrame, CatchMonitor, analyze_catch_frame, detect_rainbow_talent
+from bsm.kibo_catch import (
+    CatchFrame,
+    CatchMonitor,
+    _enhance_dark_text,
+    _enhance_white_text,
+    analyze_catch_frame,
+    detect_rainbow_talent,
+)
 
 
-def _make_catch_canvas(w=1280, h=720, rainbow=False, gold_only=False):
-    img = np.full((h, w, 3), (170, 140, 150), dtype=np.uint8)
+def _make_catch_canvas(w=1280, h=720, rainbow=False, gold_only=False, bg=(170, 140, 150)):
+    img = np.full((h, w, 3), bg, dtype=np.uint8)
     # Bright pale bottom panel.
     img[int(h * 0.66):, :] = (232, 222, 228)
     # Centered green power pill.
@@ -96,6 +103,26 @@ class KiboCatchTests(unittest.TestCase):
         self.assertIsNone(monitor.evaluate(CatchFrame(False), now=13.3))
         second = CatchFrame(True, True, prefix="星彩", name="星彩咩咩", shiny=True)
         self.assertEqual(monitor.evaluate(second, now=16.0)[0], "new")
+
+    def test_detects_rainbow_across_resolutions_on_purple_bg_and_enhances_text(self):
+        for w, h in ((1280, 720), (1920, 1080), (2560, 1440)):
+            purple_rainbow = _make_catch_canvas(w=w, h=h, rainbow=True, bg=(185, 130, 160))
+            self.assertTrue(detect_rainbow_talent(purple_rainbow), msg=f"failed rainbow at {w}x{h}")
+            purple_gold = _make_catch_canvas(w=w, h=h, gold_only=True, bg=(185, 130, 160))
+            self.assertFalse(detect_rainbow_talent(purple_gold), msg=f"false positive gold at {w}x{h}")
+
+        tl_crop = np.full((48, 320, 3), (130, 185, 150), dtype=np.uint8)
+        cv2.putText(tl_crop, "51/60", (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (250, 250, 250), 2)
+        enh_tl = _enhance_white_text(tl_crop)
+        self.assertEqual(enh_tl.ndim, 3)
+        self.assertGreater(enh_tl.shape[0], tl_crop.shape[0])
+        self.assertLess(int(enh_tl.min()), 10)
+        self.assertGreater(int(enh_tl.max()), 245)
+
+        bot_crop = np.full((120, 600, 3), (232, 222, 228), dtype=np.uint8)
+        cv2.putText(bot_crop, "CLOSE", (200, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (70, 70, 70), 2)
+        enh_bot = _enhance_dark_text(bot_crop)
+        self.assertEqual(enh_bot.shape[:2], (240, 1200))
 
 
 if __name__ == "__main__":

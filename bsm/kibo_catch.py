@@ -123,6 +123,30 @@ def _is_rainbow_circle(patch_bgr, cx, cy, radius):
     return min(warm_rp, cool) / max(warm_rp, cool) >= 0.25
 
 
+def _enhance_white_text(bgr):
+    """增强浅色/复杂背景上的白色标题文字对比度，提高 WinRT OCR 对「星彩/异色」前缀的召回。"""
+    h, w = bgr.shape[:2]
+    scale = 3 if h < 70 else (2 if h < 130 else 1)
+    up = cv2.resize(bgr, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC) if scale > 1 else bgr
+    gray = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
+    sigma = max(5.0, up.shape[0] * 0.08)
+    bg = cv2.GaussianBlur(gray, (0, 0), sigma)
+    diff = cv2.subtract(gray, bg)
+    norm = cv2.normalize(diff, None, 0, 255, cv2.NORM_MINMAX)
+    _, otsu = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return cv2.cvtColor(255 - otsu, cv2.COLOR_GRAY2BGR)
+
+
+def _enhance_dark_text(bgr):
+    """增强底部浅色面板上深色操作提示文字的局部对比度。"""
+    h, w = bgr.shape[:2]
+    scale = 2 if h < 200 else 1
+    up = cv2.resize(bgr, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC) if scale > 1 else bgr
+    gray = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
+    return cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR)
+
+
 def detect_rainbow_talent(frame_bgr):
     """检测抓捕画面右侧天赋区是否存在三星彩色天赋徽章（闪光）。"""
     if frame_bgr is None or frame_bgr.size == 0:
@@ -132,13 +156,14 @@ def detect_rainbow_talent(frame_bgr):
         return False
     cx = w / 2.0
     rx1 = max(0, int(cx + 0.10 * h))
-    rx2 = min(w, int(cx + 0.56 * h))
+    rx2 = min(w, int(cx + 0.50 * h))
     ry1 = int(0.18 * h)
     ry2 = min(h, int(0.60 * h))
     if rx2 - rx1 < 24 or ry2 - ry1 < 24:
         return False
 
     roi = frame_bgr[ry1:ry2, rx1:rx2]
+    rh, rw = roi.shape[:2]
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     min_r = max(8, int(0.018 * h))
     max_r = max(min_r + 4, int(0.038 * h))
@@ -155,19 +180,13 @@ def detect_rainbow_talent(frame_bgr):
     candidates = []
     if circles is not None:
         for cx_r, cy_r, r in circles[0]:
-            candidates.append((int(round(cx_r)), int(round(cy_r)), max(min_r, int(round(r * 1.2)))))
+            px, py = int(round(cx_r)), int(round(cy_r))
+            base_r = max(min_r, int(round(r)))
+            pad_r = min(max_r, max(min_r, int(round(r * 1.15))))
+            candidates.append((px, py, base_r))
+            if pad_r != base_r:
+                candidates.append((px, py, pad_r))
 
-    # 兜底：若 Hough 未检测到圆，则检查高饱和高亮连通块
-    if not candidates:
-        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        blob = ((hsv_roi[:, :, 1] > 45) & (hsv_roi[:, :, 2] > 180)).astype(np.uint8) * 255
-        num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(blob)
-        fallback_r = max(10, int(0.025 * h))
-        for i in range(1, num_labels):
-            if stats[i, cv2.CC_STAT_AREA] >= max(20, int(0.0005 * h * h)):
-                candidates.append((int(round(centroids[i][0])), int(round(centroids[i][1])), fallback_r))
-
-    rh, rw = roi.shape[:2]
     for px, py, pr in candidates:
         x1, y1 = max(0, px - pr), max(0, py - pr)
         x2, y2 = min(rw, px + pr + 1), min(rh, py + pr + 1)
@@ -175,6 +194,19 @@ def detect_rainbow_talent(frame_bgr):
             continue
         if _is_rainbow_circle(roi[y1:y2, x1:x2], px - x1, py - y1, pr):
             return True
+
+    # 兜底：若 Hough 圆候选未命中（含微缩放偏移），检查高饱和高亮连通块
+    hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    blob = ((hsv_roi[:, :, 1] > 45) & (hsv_roi[:, :, 2] > 180)).astype(np.uint8) * 255
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(blob)
+    fallback_r = max(10, int(0.025 * h))
+    for i in range(1, num_labels):
+        if stats[i, cv2.CC_STAT_AREA] >= max(20, int(0.0005 * h * h)):
+            px, py = int(round(centroids[i][0])), int(round(centroids[i][1]))
+            x1, y1 = max(0, px - fallback_r), max(0, py - fallback_r)
+            x2, y2 = min(rw, px + fallback_r + 1), min(rh, py + fallback_r + 1)
+            if x2 > x1 and y2 > y1 and _is_rainbow_circle(roi[y1:y2, x1:x2], px - x1, py - y1, fallback_r):
+                return True
     return False
 
 
@@ -209,13 +241,19 @@ def analyze_catch_frame(frame_bgr, ocr_fn=None):
     bot = frame_bgr[int(h * 0.76):int(h * 0.96), int(w * 0.20):int(w * 0.80)]
     bot_text = ocr(bot)
     has_bot_text = any(keyword in bot_text for keyword in CATCH_KEYWORDS)
+    if not has_bot_text and ocr_fn is None:
+        bot_text = ocr(_enhance_dark_text(bot))
+        has_bot_text = any(keyword in bot_text for keyword in CATCH_KEYWORDS)
     has_pill = _has_green_power_pill(frame_bgr)
     if not has_bot_text and not has_pill:
         return CatchFrame(False)
 
-    tl = frame_bgr[int(h * 0.04):int(h * 0.20), 0:int(w * 0.38)]
+    tl = frame_bgr[int(h * 0.06):int(h * 0.16), int(w * 0.01):int(w * 0.36)]
     tl_text = ocr(tl)
     match = PREFIX_PATTERN.search(tl_text)
+    if not match and ocr_fn is None:
+        tl_text = ocr(_enhance_white_text(tl))
+        match = PREFIX_PATTERN.search(tl_text)
     prefix = match.group(1) if match else ""
     name = f"{prefix}{match.group(2) or ''}" if match else ""
     shiny = detect_rainbow_talent(frame_bgr)

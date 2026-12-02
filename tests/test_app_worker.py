@@ -1,7 +1,11 @@
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 import app
+from bsm.kibo_catch import CatchFrame
+from bsm.locator import Fix
 
 
 class WorkerTests(unittest.TestCase):
@@ -41,6 +45,41 @@ class WorkerTests(unittest.TestCase):
         events = list(worker.drain())
         pois = next(payload for event, payload in events if event == "pois")
         self.assertTrue(set(pois) <= {"xysg", "fls"})
+
+    def test_catch_check_runs_when_non_none_frame_fails_localization_and_clears_on_fix(self):
+        worker = app.LiveWorker(15, "xysg")
+        worker.sweep_active.set()
+        worker.stop = Mock()
+        worker.stop.is_set.side_effect = [False, False, True]
+
+        capture = Mock()
+        roi_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+        full_frame = np.full((120, 200, 3), 180, dtype=np.uint8)
+        capture.grab.side_effect = [(roi_frame, None), (roi_frame, None)]
+        capture.grab_client.return_value = full_frame
+        capture.window_snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
+
+        tracker = Mock()
+        tracker.visible = False
+        tracker.region = "xysg"
+        tracker.step.side_effect = [
+            (None, "小地图不可见", None),
+            (Fix("xysg", 100.0, 200.0, 0.9, 1.0), "已定位", "track"),
+        ]
+
+        detected = CatchFrame(True, True, prefix="星彩", name="星彩蒜绒", shiny=True)
+        with (patch.object(app, "Tracker", return_value=tracker),
+              patch.object(app, "analyze_catch_frame", return_value=detected) as analyze_mock,
+              patch.object(app, "estimate_heading", return_value=0.0),
+              patch.object(app, "perf_counter", side_effect=[1.0, 1.01, 1.02, 1.8, 1.81, 1.82])):
+            worker.track(capture, Mock(), Mock())
+
+        capture.grab_client.assert_called_once_with()
+        analyze_mock.assert_called_once_with(full_frame)
+        events = [evt for evt, _ in worker.drain()]
+        self.assertIn("catch_frame", events)
+        self.assertIn("catch_clear", events)
+        self.assertLess(events.index("catch_frame"), events.index("catch_clear"))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import logging
 import math
 from pathlib import PureWindowsPath
 import sys
+from time import perf_counter
 
 import numpy as np
 
@@ -27,6 +28,7 @@ def scaled_roi(left, top, width, height):
 
 if sys.platform == "win32":
     user = c.WinDLL("user32", use_last_error=True)
+    gdi = c.WinDLL("gdi32", use_last_error=True)
     kernel = c.WinDLL("kernel32", use_last_error=True)
     enum_proc = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 
@@ -42,10 +44,41 @@ if sys.platform == "win32":
     visible = bind(user, "IsWindowVisible", w.BOOL, w.HWND)
     iconic = bind(user, "IsIconic", w.BOOL, w.HWND)
     client_rect = bind(user, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
+    window_rect = bind(user, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
     client_to_screen = bind(user, "ClientToScreen", w.BOOL, w.HWND, c.POINTER(w.POINT))
     window_from_point = bind(user, "WindowFromPoint", w.HWND, w.POINT)
     ancestor = bind(user, "GetAncestor", w.HWND, w.HWND, w.UINT)
     foreground = bind(user, "GetForegroundWindow", w.HWND)
+    get_dc = bind(user, "GetDC", w.HDC, w.HWND)
+    release_dc = bind(user, "ReleaseDC", c.c_int, w.HWND, w.HDC)
+    print_window = bind(user, "PrintWindow", w.BOOL, w.HWND, w.HDC, w.UINT)
+    create_compat_dc = bind(gdi, "CreateCompatibleDC", w.HDC, w.HDC)
+    delete_dc = bind(gdi, "DeleteDC", w.BOOL, w.HDC)
+    create_dib_section = bind(
+        gdi, "CreateDIBSection", w.HBITMAP, w.HDC, c.c_void_p, w.UINT,
+        c.POINTER(c.c_void_p), w.HANDLE, w.DWORD,
+    )
+    select_object = bind(gdi, "SelectObject", w.HGDIOBJ, w.HDC, w.HGDIOBJ)
+    delete_object = bind(gdi, "DeleteObject", w.BOOL, w.HGDIOBJ)
+
+    PW_CLIENTONLY = 0x1
+    PW_RENDERFULLCONTENT = 0x2
+
+    class BITMAPINFOHEADER(c.Structure):
+        _fields_ = [
+            ("biSize", w.DWORD),
+            ("biWidth", w.LONG),
+            ("biHeight", w.LONG),
+            ("biPlanes", w.WORD),
+            ("biBitCount", w.WORD),
+            ("biCompression", w.DWORD),
+            ("biSizeImage", w.DWORD),
+            ("biXPelsPerMeter", w.LONG),
+            ("biYPelsPerMeter", w.LONG),
+            ("biClrUsed", w.DWORD),
+            ("biClrImportant", w.DWORD),
+        ]
+
     hook_proc = c.WINFUNCTYPE(w.LPARAM, c.c_int, w.WPARAM, w.LPARAM)
     set_hook = bind(user, "SetWindowsHookExW", w.HHOOK, c.c_int, hook_proc, w.HINSTANCE, w.DWORD)
     next_hook = bind(user, "CallNextHookEx", w.LPARAM, w.HHOOK, c.c_int, w.WPARAM, w.LPARAM)
@@ -153,6 +186,78 @@ def capture_roi(left, top, width, height, circle):
     return dict(left=left+x1, top=top+y1, width=x2-x1, height=y2-y1), padding
 
 
+class _WindowSurface:
+    """复用 GDI DIB 缓冲区并通过 PrintWindow 仅截取目标窗口画面。"""
+
+    def __init__(self):
+        self._hdc = None
+        self._hbmp = None
+        self._old = None
+        self._bits = None
+        self._size = None
+
+    def _ensure(self, hdc_win, width, height):
+        if self._size == (width, height) and self._hdc and self._hbmp and self._bits:
+            return True
+        self.close()
+        hdc_mem = create_compat_dc(hdc_win)
+        if not hdc_mem:
+            return False
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = c.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = width
+        bmi.biHeight = -height
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0
+        bits = c.c_void_p()
+        hbmp = create_dib_section(hdc_mem, c.byref(bmi), 0, c.byref(bits), None, 0)
+        if not hbmp or not bits.value:
+            if hbmp:
+                delete_object(hbmp)
+            delete_dc(hdc_mem)
+            return False
+        self._hdc = hdc_mem
+        self._hbmp = hbmp
+        self._old = select_object(hdc_mem, hbmp)
+        self._bits = bits.value
+        self._size = (width, height)
+        return True
+
+    def capture(self, hwnd, width, height, flags):
+        if width <= 0 or height <= 0:
+            return None
+        hdc_win = get_dc(hwnd)
+        if not hdc_win:
+            return None
+        try:
+            if not self._ensure(hdc_win, width, height):
+                return None
+            c.memset(self._bits, 0, width * height * 4)
+            if not print_window(hwnd, self._hdc, flags):
+                return None
+            return (
+                np.ctypeslib.as_array((c.c_ubyte * (width * height * 4)).from_address(self._bits))
+                .reshape(height, width, 4)[:, :, :3]
+                .copy()
+            )
+        finally:
+            release_dc(hwnd, hdc_win)
+
+    def close(self):
+        if self._hdc is not None:
+            if self._old is not None:
+                select_object(self._hdc, self._old)
+            if self._hbmp is not None:
+                delete_object(self._hbmp)
+            delete_dc(self._hdc)
+        self._hdc = None
+        self._hbmp = None
+        self._old = None
+        self._bits = None
+        self._size = None
+
+
 class Capture:
     def __init__(self):
         import mss
@@ -165,8 +270,17 @@ class Capture:
         self.circle = None
         self._window_snapshot = (None, None, None)
         self.calibration = load()["calibration"]
+        self._surface = _WindowSurface() if sys.platform == "win32" else None
+        self._pw_flag = 3
+        self._pw_verified = False
+        self._pw_fail_count = 0
+        self._pw_disabled_until = 0.0
+        self._pw_logged_fallback = False
+        self._last_client = None
 
     def close(self):
+        if self._surface is not None:
+            self._surface.close()
         self.screen.close()
 
     @property
@@ -174,7 +288,7 @@ class Capture:
         return self._window_snapshot
 
     def report(self, state, now):
-        if state != "小地图不可见" or foreground() != self.hwnd:
+        if state != "小地图不可见" or not (self._pw_verified or foreground() == self.hwnd):
             self.invisible_since = None
         elif self.invisible_since is None:
             self.invisible_since = now
@@ -182,21 +296,59 @@ class Capture:
     def _grab(self, roi):
         return np.asarray(self.screen.grab(roi))[:, :, :3].copy()
 
+    def _grab_window_client(self, hwnd, client):
+        if self._surface is None:
+            return None
+        left, top, width, height = client
+
+        def _try_flag(flag):
+            if flag == (PW_CLIENTONLY | PW_RENDERFULLCONTENT):
+                return self._surface.capture(hwnd, width, height, flag)
+            wr = w.RECT()
+            if not window_rect(hwnd, c.byref(wr)):
+                return None
+            ww, wh = wr.right - wr.left, wr.bottom - wr.top
+            if ww <= 0 or wh <= 0:
+                return None
+            img = self._surface.capture(hwnd, ww, wh, PW_RENDERFULLCONTENT)
+            if img is None:
+                return None
+            ox, oy = left - wr.left, top - wr.top
+            if ox < 0 or oy < 0 or ox + width > img.shape[1] or oy + height > img.shape[0]:
+                return None
+            return img[oy:oy + height, ox:ox + width].copy()
+
+        first = _try_flag(self._pw_flag)
+        if first is not None and first.any():
+            return first
+        alt_flag = PW_RENDERFULLCONTENT if self._pw_flag == 3 else (PW_CLIENTONLY | PW_RENDERFULLCONTENT)
+        alt = _try_flag(alt_flag)
+        if alt is not None and alt.any():
+            self._pw_flag = alt_flag
+            return alt
+        return first if first is not None else alt
+
     def grab_client(self):
-        """在游戏窗口处于前台时截取完整客户区画面（供抓捕结算识别）。"""
-        if not self.hwnd or foreground() != self.hwnd:
+        """截取游戏客户区完整画面（优先复用窗口直截缓存，避免被遮挡）。"""
+        if self._last_client is not None:
+            ts, key, frame = self._last_client
+            if key == self.client_key and perf_counter() - ts < 0.5:
+                return frame
+        if not self.hwnd:
             return None
         client = window_client(self.hwnd)
         if client is None:
             return None
+        if self._surface is not None and perf_counter() >= self._pw_disabled_until:
+            frame = self._grab_window_client(self.hwnd, client)
+            if frame is not None and frame.any():
+                return frame
+        if foreground() != self.hwnd:
+            return None
         left, top, width, height = client
         return self._grab(dict(left=left, top=top, width=width, height=height))
 
-    def _calibrate(self, left, top, width, height, size):
-        sw, sh = search_size(width, height)
-        if min(sw, sh) < 20:
-            return
-        frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
+    def _calibrate_from_frame(self, frame, width, height, size):
         detection = detect_minimap(frame, (width, height))
         if detection is not None:
             self.circle = detection[:3]
@@ -208,13 +360,22 @@ class Capture:
                     logging.exception("保存小地图校准失败")
             logging.info("小地图校准: %s -> 中心(%.0f,%.0f) 半径%.0f", size, *self.circle)
 
+    def _calibrate(self, left, top, width, height, size):
+        sw, sh = search_size(width, height)
+        if min(sw, sh) < 20:
+            return
+        frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
+        self._calibrate_from_frame(frame, width, height, size)
+
     def grab(self, now, calibrating=lambda: None):
+        self._last_client = None
         if now >= self.next_find:
             self.hwnd = find_game()
             self.next_find = now + 1
         client = window_client(self.hwnd)
         if client is None:
             self.client_key = None
+            self._pw_verified = False
             self._window_snapshot = (self.hwnd, None, None)
             return None, "未找到游戏"
         left, top, width, height = client
@@ -223,6 +384,11 @@ class Capture:
         if key != self.client_key:
             self.client_key = key
             self.invisible_since = None
+            self._pw_flag = 3
+            self._pw_verified = False
+            self._pw_fail_count = 0
+            self._pw_disabled_until = 0.0
+            self._pw_logged_fallback = False
             cached = self.calibration.get(size)
             self.circle = None
             if (isinstance(cached, list) and len(cached) == 3
@@ -231,6 +397,65 @@ class Capture:
                 if plausible(x, y, r, height) and r <= x < width-r and r <= y < height-r:
                     self.circle = tuple(cached)
         stale = self.invisible_since is not None and now-self.invisible_since > 5
+
+        if self._surface is not None and now >= self._pw_disabled_until:
+            client_frame = self._grab_window_client(self.hwnd, client)
+            if client_frame is not None and client_frame.any():
+                self._pw_verified = True
+                self._pw_fail_count = 0
+                self._pw_logged_fallback = False
+                self._last_client = (now, self.client_key, client_frame)
+                if now >= self.next_calibration and (self.circle is None or stale):
+                    self.next_calibration = now + 3
+                    sw, sh = search_size(width, height)
+                    if min(sw, sh) >= 20:
+                        calibrating()
+                        self._calibrate_from_frame(client_frame[:sh, :sw], width, height, size)
+                roi, padding = capture_roi(*client, self.circle)
+                screen_roi = tuple(roi[k] for k in ("left", "top", "width", "height")) if roi else None
+                self._window_snapshot = (self.hwnd, client, screen_roi)
+                if roi is None:
+                    return None, "小地图不可见"
+                rx, ry = roi["left"] - left, roi["top"] - top
+                return pad_roi(client_frame[ry:ry + roi["height"], rx:rx + roi["width"]].copy(), padding), None
+
+            if client_frame is not None and self._pw_verified:
+                roi, padding = capture_roi(*client, self.circle)
+                screen_roi = tuple(roi[k] for k in ("left", "top", "width", "height")) if roi else None
+                self._window_snapshot = (self.hwnd, client, screen_roi)
+                if roi is None:
+                    return None, "小地图不可见"
+                center = w.POINT(roi["left"] + roi["width"]//2, roi["top"] + roi["height"]//2)
+                if ancestor(window_from_point(center), 2) == self.hwnd:
+                    mss_crop = self._grab(roi)
+                    if not mss_crop.any():
+                        self._pw_fail_count = 0
+                        return pad_roi(mss_crop, padding), None
+                    self._pw_fail_count += 1
+                    if self._pw_fail_count >= 3:
+                        self._pw_verified = False
+                        self._pw_disabled_until = now + 5.0
+                        if not self._pw_logged_fallback:
+                            logging.info("窗口直截暂不可用，回退桌面截屏")
+                            self._pw_logged_fallback = True
+                    return pad_roi(mss_crop, padding), None
+                self._pw_fail_count += 1
+                if self._pw_fail_count < 3:
+                    rx, ry = roi["left"] - left, roi["top"] - top
+                    return pad_roi(client_frame[ry:ry + roi["height"], rx:rx + roi["width"]].copy(), padding), None
+                self._pw_verified = False
+                self._pw_disabled_until = now + 5.0
+                if not self._pw_logged_fallback:
+                    logging.info("窗口直截暂不可用，回退桌面截屏")
+                    self._pw_logged_fallback = True
+            elif now >= self._pw_disabled_until:
+                self._pw_fail_count += 1
+                if self._pw_fail_count >= 3:
+                    self._pw_disabled_until = now + 5.0
+                    if not self._pw_logged_fallback:
+                        logging.info("窗口直截暂不可用，回退桌面截屏")
+                        self._pw_logged_fallback = True
+
         if now >= self.next_calibration and (self.circle is None or stale) and foreground() == self.hwnd:
             self.next_calibration = now + 3
             calibrating()
