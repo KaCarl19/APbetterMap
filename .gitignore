@@ -15,5 +15,9 @@ logs/
 # Python
 __pycache__/
 *.pyc
+.venv/
+build/
+dist/
+*.spec
 # 宣传片成片（体积大，不进仓库）
 promo/

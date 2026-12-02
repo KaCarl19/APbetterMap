@@ -1,0 +1,271 @@
+from datetime import datetime, timedelta, timezone
+from http.cookiejar import CookieJar
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from urllib.error import HTTPError
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+
+import numpy as np
+from PIL import Image
+
+from bsm.lan import LanServer
+from bsm.poi import POIIndex, Point
+from bsm.render import METERS_PER_PIXEL, viewport_image
+from bsm.store import BEIJING, UserStore, sanitize, sweep_defaults
+from bsm.sweep import SWEEP_RADIUS_METERS, SweepTracker, radius_px, sweep_day_key
+import bsm.ui as ui
+
+
+class SweepDayTests(unittest.TestCase):
+    def test_day_key_rolls_over_at_four_am_beijing_time(self):
+        before = datetime(2026, 12, 2, 3, 59, 59, tzinfo=BEIJING)
+        at_four = datetime(2026, 12, 2, 4, 0, 0, tzinfo=BEIJING)
+        self.assertEqual(sweep_day_key(before), "2026-12-01")
+        self.assertEqual(sweep_day_key(at_four), "2026-12-02")
+
+        utc_before = datetime(2026, 12, 1, 19, 59, 59, tzinfo=timezone.utc)
+        utc_at_four = datetime(2026, 12, 1, 20, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(sweep_day_key(utc_before), "2026-12-01")
+        self.assertEqual(sweep_day_key(utc_at_four), "2026-12-02")
+
+    def test_ensure_fresh_day_and_from_data_clear_previous_day(self):
+        day1 = datetime(2026, 12, 2, 3, 50, 0, tzinfo=BEIJING)
+        day2 = datetime(2026, 12, 2, 4, 5, 0, tzinfo=BEIJING)
+        tracker = SweepTracker(enabled=True, visible=False, day=sweep_day_key(day1))
+        self.assertTrue(tracker.record("xysg", 1000, 1000, now=day1))
+        self.assertTrue(tracker.is_covered("xysg", 1000, 1000))
+
+        self.assertFalse(tracker.ensure_fresh_day(now=day1 + timedelta(minutes=5)))
+        self.assertTrue(tracker.ensure_fresh_day(now=day2))
+        self.assertEqual(tracker.day, "2026-12-02")
+        self.assertEqual(tracker.strokes, {})
+        self.assertFalse(tracker.is_covered("xysg", 1000, 1000))
+        self.assertTrue(tracker.enabled)
+        self.assertFalse(tracker.visible)
+
+        reloaded = SweepTracker.from_data({
+            "enabled": True, "visible": True, "day": "2026-12-01",
+            "strokes": {"xysg": [[[1000, 1000]]]},
+        }, now=day2)
+        self.assertEqual(reloaded.day, "2026-12-02")
+        self.assertEqual(reloaded.strokes, {})
+        self.assertTrue(reloaded.enabled)
+
+
+class SweepRecordingTests(unittest.TestCase):
+    def test_radius_pixels_match_hundred_meters(self):
+        for region in ("xysg", "fls", "xll"):
+            self.assertAlmostEqual(radius_px(region), SWEEP_RADIUS_METERS / METERS_PER_PIXEL[region])
+
+    def test_recording_min_step_capsule_and_teleport_break(self):
+        now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
+        tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
+        px_per_m = 1.0 / METERS_PER_PIXEL["xysg"]
+
+        self.assertTrue(tracker.record("xysg", 1000, 1000, now=now))
+        # Moving < 5 meters is ignored.
+        self.assertFalse(tracker.record("xysg", 1000 + 2 * px_per_m, 1000, now=now))
+        self.assertEqual(len(tracker.strokes["xysg"][0]), 1)
+
+        # Normal walk of 60 meters connects a continuous capsule covering midpoint.
+        self.assertTrue(tracker.record("xysg", 1000 + 60 * px_per_m, 1000, now=now))
+        self.assertEqual(len(tracker.strokes["xysg"]), 1)
+        self.assertEqual(len(tracker.strokes["xysg"][0]), 2)
+        self.assertTrue(tracker.is_covered("xysg", 1000 + 30 * px_per_m, 1000 + 50 * px_per_m))
+
+        # Teleport jump > 100 meters breaks the stroke without covering the gap.
+        self.assertTrue(tracker.record("xysg", 1000 + 500 * px_per_m, 1000, now=now))
+        self.assertEqual(len(tracker.strokes["xysg"]), 2)
+        self.assertFalse(tracker.is_covered("xysg", 1000 + 280 * px_per_m, 1000))
+        self.assertTrue(tracker.is_covered("xysg", 1000 + 500 * px_per_m, 1000))
+
+        # break_stroke() forces a new stroke even for a short hop after fix loss.
+        tracker.break_stroke()
+        self.assertTrue(tracker.record("xysg", 1000 + 550 * px_per_m, 1000, now=now))
+        self.assertEqual(len(tracker.strokes["xysg"]), 3)
+
+    def test_stats_counts_and_uncovered_sorting(self):
+        now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
+        tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
+        tracker.record("xysg", 1000, 1000, now=now)
+        points = [
+            Point("k1", "奇波1", "可捕捉奇波", 1050, 1000),
+            Point("k2", "候选1", "奇波候选出生位置", 4000, 4000),
+            Point("b1", "首领1", "地区首领", 1000, 1080),
+            Point("b2", "首领2", "地区首领", 5000, 5000),
+            Point("e1", "蛋1", "奇波蛋", 1020, 1020),
+            Point("e2", "蛋候选1", "奇波蛋刷新候选", 6000, 6000),
+            Point("c1", "宝箱1", "宝箱", 2000, 2000),
+        ]
+        st = tracker.stats("xysg", points)
+        self.assertEqual(st["kibo"], (1, 2))
+        self.assertEqual(st["boss"], (1, 2))
+        self.assertEqual(st["egg"], (1, 2))
+        # Without origin, bosses appear before kibo.
+        self.assertEqual([p.id for p in st["uncovered"]], ["b2", "k2"])
+
+        st_origin = tracker.stats("xysg", points, origin=(3900, 3900))
+        self.assertEqual([p.id for p in st_origin["uncovered"]], ["k2", "b2"])
+
+
+class SweepPersistenceAndRenderTests(unittest.TestCase):
+    def test_store_sanitizes_and_excludes_from_export(self):
+        self.assertEqual(sanitize({})["sweep"], sweep_defaults())
+        cleaned = sanitize({
+            "sweep": {
+                "enabled": True,
+                "visible": "bad",
+                "day": "2026-12-02",
+                "strokes": {
+                    "xysg": [[[100, 200], ["bad", 1], [-50, 99999]], []],
+                    123: [[[1, 2]]],
+                },
+            }
+        })["sweep"]
+        self.assertTrue(cleaned["enabled"])
+        self.assertTrue(cleaned["visible"])
+        self.assertEqual(cleaned["day"], "2026-12-02")
+        self.assertEqual(cleaned["strokes"], {"xysg": [[[100.0, 200.0], [0.0, 8192.0]]]})
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "user.json"
+            store = UserStore(path)
+            store.data["sweep"] = cleaned
+            store.set_done("xysg", "p1", True)
+            store.save()
+            self.assertEqual(UserStore(path).data["sweep"], cleaned)
+
+            exported = Path(directory) / "export.json"
+            store.export_to(exported)
+            payload = json.loads(exported.read_text(encoding="utf-8"))
+            self.assertNotIn("sweep", payload)
+
+    def test_viewport_image_composites_sweep_mask_and_uncovered_dots(self):
+        now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
+        tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
+        tracker.record("fls", 200, 200, now=now)
+        mask = tracker.mask("fls")
+        data = SimpleNamespace(
+            display={8: np.full((1024, 1024, 3), 40, dtype=np.uint8)},
+        )
+        uncovered = (Point("b2", "首领2", "地区首领", 500, 500),
+                     Point("k2", "奇波2", "可捕捉奇波", 600, 600))
+        for theme in ("dark", "light"):
+            image, x, y = viewport_image(data, (400, 400), 0.1, 160, 160,
+                                         sweep_mask=mask, theme_name=theme, uncovered=uncovered)
+            self.assertEqual(image.mode, "RGB")
+            arr = np.asarray(image)
+            self.assertFalse(np.all(arr == 40))
+
+
+class SweepLanTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.server = LanServer(lambda: {}, root / "lan.json")
+        self.server.publish_state(dict(region="xysg", fix=True, x=100, y=100, trail=[]))
+        self.server.publish_pois("xysg", (), {}, set(), False)
+        self.server.start(port=0, host="127.0.0.1")
+        self.addCleanup(self.server.stop)
+        self.base = f"http://127.0.0.1:{self.server.port}"
+        self.opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+        with self.opener.open(Request(self.base + "/?k=" + self.server.token), timeout=3) as resp:
+            resp.read()
+
+    def test_api_sweep_get_post_and_sse(self):
+        with self.opener.open(Request(self.base + "/api/sweep?region=xysg"), timeout=3) as resp:
+            initial = json.load(resp)
+        self.assertFalse(initial["enabled"])
+        self.assertEqual(initial["version"], 0)
+
+        headers = {"Content-Type": "application/json"}
+        with self.opener.open(Request(
+            self.base + "/api/sweep",
+            data=b'{"region":"xysg","action":"toggle"}',
+            headers=headers,
+        ), timeout=3) as resp:
+            self.assertEqual(resp.status, 202)
+        self.assertEqual(self.server.next_sweep_action(), ("xysg", "toggle"))
+
+        with self.assertRaises(HTTPError) as caught:
+            self.opener.open(Request(
+                self.base + "/api/sweep",
+                data=b'{"region":"xysg","action":"bad"}',
+                headers=headers,
+            ), timeout=3)
+        self.assertEqual(caught.exception.code, 400)
+        caught.exception.close()
+
+        with self.opener.open(Request(self.base + "/events"), timeout=3) as stream:
+            # Skip initial state & pois events.
+            for _ in range(6):
+                stream.readline()
+            self.server.publish_sweep("xysg", {
+                "enabled": True, "visible": True, "radius_m": 100.0,
+                "day": "2026-12-02", "strokes": [[[100, 100]]],
+                "stats": {"kibo": [1, 2], "boss": [0, 1], "egg": [0, 0]},
+            })
+            self.assertEqual(stream.readline(), b"event: sweep\n")
+            self.assertEqual(int(stream.readline()[6:]), 1)
+            self.assertEqual(stream.readline(), b"\n")
+
+
+class SweepUITests(unittest.TestCase):
+    def test_window_sweep_controls_theme_and_lan_sync(self):
+        import queue
+        import tkinter as tk
+        from threading import Event
+        from unittest import mock
+
+        class Worker:
+            def __init__(self):
+                self.events, self.selection, self.stop = queue.SimpleQueue(), queue.SimpleQueue(), Event()
+
+            def drain(self):
+                return iter(())
+
+            def start_asset_download(self):
+                return False
+
+            def cancel_asset_download(self):
+                pass
+
+        with TemporaryDirectory() as directory:
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                user_path = Path(directory) / "user.json"
+                with mock.patch.object(ui, "UserStore", lambda: UserStore(user_path)):
+                    window = ui.MapWindow(
+                        root, {"region": "xysg", "zoom": 1, "geometry": "1000x700+0+0", "hz": 5},
+                        Worker(), lambda *a, **k: None, None,
+                    )
+                window.pois["xysg"] = POIIndex([
+                    Point("k1", "奇波1", "可捕捉奇波", 1050, 1000),
+                    Point("b1", "首领1", "地区首领", 4000, 4000),
+                ])
+                window.fix = SimpleNamespace(region="xysg", x=1000.0, y=1000.0, score=0.95)
+                window.chip.update_state("已定位", "ok")
+                window.show_tab("sweep")
+                window.toggle_sweep()
+                self.assertTrue(window.sweep.enabled)
+                self.assertIn("奇波覆盖：1 / 1", window.sweep_summary.get())
+                self.assertIn("地区首领：0 / 1", window.sweep_summary.get())
+                self.assertEqual([p.id for p in window.sweep_list.points], ["b1"])
+
+                window.toggle_sweep_visibility()
+                self.assertFalse(window.sweep.visible)
+                window.toggle_theme()
+                window.clear_sweep_region()
+                self.assertEqual(window.sweep.strokes, {})
+                window.worker.stop.set()
+            finally:
+                root.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()

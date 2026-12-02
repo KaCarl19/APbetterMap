@@ -3,6 +3,7 @@ from functools import lru_cache
 import math
 
 import cv2
+import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from .mapdata import SIZE
@@ -13,9 +14,63 @@ BACKGROUND = "#161D28"
 # Fit world X/Z against map lng/(8192-lat), excluding spawners.
 # RMS residuals: 1.06e-5 m for xysg and 1.23e-5 m for fls.
 METERS_PER_PIXEL = {"xysg": 2100 / SIZE, "fls": 2500 / SIZE, "xll": 350 / 2048}
+_EDGE_KERNEL = np.ones((3, 3), np.uint8)
 
 
-def viewport_image(data, center, zoom, width, height):
+def composite_sweep_bgr(scaled_bgr, sweep_mask, map_left, map_top, map_right, map_bottom,
+                        theme_name="dark", uncovered=()):
+    """把扫图 100 米覆盖掩膜（以及全图缩放下未覆盖的奇波/首领提示点）合成为底图 BGR。"""
+    out_h, out_w = scaled_bgr.shape[:2]
+    span_x = map_right - map_left
+    span_y = map_bottom - map_top
+    if out_w <= 0 or out_h <= 0 or span_x <= 0 or span_y <= 0:
+        return scaled_bgr
+
+    if sweep_mask is not None and sweep_mask.size:
+        mask_scale = SIZE / sweep_mask.shape[0]
+        sx = span_x / (out_w * mask_scale)
+        sy = span_y / (out_h * mask_scale)
+        matrix = np.array([[sx, 0.0, map_left / mask_scale],
+                           [0.0, sy, map_top / mask_scale]], dtype=np.float32)
+        warped = cv2.warpAffine(sweep_mask, matrix, (out_w, out_h),
+                                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        binary = (warped > 127).astype(np.uint8)
+        if np.any(binary):
+            edge = cv2.morphologyEx(binary, cv2.MORPH_GRADIENT, _EDGE_KERNEL) > 0
+            interior = (binary > 0) & ~edge
+            if theme_name == "light":
+                fill_bgr = np.array((120, 168, 24), dtype=np.float32)
+                edge_bgr = np.array((96, 138, 16), dtype=np.float32)
+                fill_alpha, edge_alpha = 0.22, 0.75
+            else:
+                fill_bgr = np.array((164, 216, 63), dtype=np.float32)
+                edge_bgr = np.array((195, 240, 101), dtype=np.float32)
+                fill_alpha, edge_alpha = 0.24, 0.72
+            if np.any(interior):
+                vals = scaled_bgr[interior].astype(np.float32)
+                scaled_bgr[interior] = (vals * (1.0 - fill_alpha) + fill_bgr * fill_alpha).astype(np.uint8)
+            if np.any(edge):
+                vals = scaled_bgr[edge].astype(np.float32)
+                scaled_bgr[edge] = (vals * (1.0 - edge_alpha) + edge_bgr * edge_alpha).astype(np.uint8)
+
+    if uncovered:
+        border = (255, 255, 255) if theme_name == "light" else (24, 29, 40)
+        scale_x = out_w / span_x
+        scale_y = out_h / span_y
+        for p in uncovered:
+            if not (map_left - 8 <= p.x <= map_right + 8 and map_top - 8 <= p.y <= map_bottom + 8):
+                continue
+            cx = round((p.x - map_left) * scale_x)
+            cy = round((p.y - map_top) * scale_y)
+            color = (48, 59, 255) if p.category == "地区首领" else (168, 92, 255)
+            cv2.circle(scaled_bgr, (cx, cy), 4, border, -1, cv2.LINE_AA)
+            cv2.circle(scaled_bgr, (cx, cy), 3, color, -1, cv2.LINE_AA)
+
+    return scaled_bgr
+
+
+def viewport_image(data, center, zoom, width, height, sweep_mask=None, theme_name="dark", uncovered=()):
     factor = 8 if zoom <= .125 else 2
     if zoom >= .75 and hasattr(data, "original_crop"):
         factor = 1
@@ -31,6 +86,9 @@ def viewport_image(data, center, zoom, width, height):
             else data.display[factor][y1:y2, x1:x2])
     size = max(1, round((x2-x1)*z)), max(1, round((y2-y1)*z))
     scaled = cv2.resize(crop, size, interpolation=cv2.INTER_AREA if z < 1 else cv2.INTER_LINEAR)
+    if sweep_mask is not None or uncovered:
+        composite_sweep_bgr(scaled, sweep_mask, x1 * factor, y1 * factor, x2 * factor, y2 * factor,
+                            theme_name, uncovered)
     return Image.fromarray(cv2.cvtColor(scaled, cv2.COLOR_BGR2RGB)), round((x1-left)*z), round((y1-top)*z)
 
 

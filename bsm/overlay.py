@@ -207,7 +207,7 @@ class OverlayWindow:
             self.settings["w"], self.settings["h"] = (max(160, size) for size in rect[2:])
             self.changed()
 
-    def update(self, now, snapshot, fix, heading, maps, pins, revision):
+    def update(self, now, snapshot, fix, heading, maps, pins, revision, sweep_mask=None):
         hwnd, previous_client, roi = snapshot
         if fix:
             self.last_fix = (fix.region, (fix.x, fix.y), None if heading is None else round(heading/5) % 72)
@@ -260,7 +260,7 @@ class OverlayWindow:
                     self.overlap = intersects_roi(rect, roi) and self.affinity_error
             self.rect, self.shown = rect, True
         self.draw_chrome(*rect[2:], fix is None)
-        self.draw(now, *rect[2:], fix is None, maps, pins, revision)
+        self.draw(now, *rect[2:], fix is None, maps, pins, revision, sweep_mask=sweep_mask)
 
     def prepare_to_show(self):
         if not self.hwnd:
@@ -306,7 +306,7 @@ class OverlayWindow:
             else:
                 canvas.itemconfigure(background, state="hidden")
 
-    def draw(self, now, width, height, stale, maps, pins, revision):
+    def draw(self, now, width, height, stale, maps, pins, revision, sweep_mask=None):
         region, center, heading = self.last_fix or (None, None, None)
         data = maps.get(region)
         zoom = self.settings["zoom"]
@@ -317,7 +317,8 @@ class OverlayWindow:
         if crop_key != self.crop_key:
             self.base = Image.new("RGBA", (width, height), C.CANVAS)
             if data is not None:
-                crop = viewport_image(data, center, zoom, width, height)
+                crop = viewport_image(data, center, zoom, width, height,
+                                      sweep_mask=sweep_mask, theme_name=C.name)
                 if crop:
                     self.base.paste(crop[0], crop[1:])
                 points, done = pins(region, center, zoom, width, height)

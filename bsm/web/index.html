@@ -47,6 +47,12 @@ button[aria-pressed=true], #done { color:var(--accent); font-weight:650 }
 button:disabled { opacity:.65; cursor:wait }
 #offline { position:fixed; top:calc(max(10px,env(safe-area-inset-top)) + 66px);
   left:50%; transform:translateX(-50%); padding:8px 14px; white-space:nowrap }
+#sweepBar { position:fixed; top:calc(max(10px,env(safe-area-inset-top)) + 64px);
+  left:max(10px,env(safe-area-inset-left)); display:flex; align-items:center; gap:6px;
+  background:var(--panel); border:1px solid var(--border); border-radius:14px;
+  box-shadow:0 5px 20px var(--shadow); padding:4px 6px 4px 10px; font-size:12px }
+#sweepBar button { min-height:30px; padding:0 8px; border-radius:8px; font-size:12px }
+#sweepBar[hidden] { display:none }
 section { position:fixed; bottom:max(10px,env(safe-area-inset-bottom)); left:50%;
   transform:translateX(-50%); width:min(440px, calc(100% - 24px)); padding:12px; }
 .detail { display:flex; align-items:center; gap:10px; margin-bottom:8px }
@@ -62,9 +68,15 @@ p { margin:4px 0 0; color:var(--muted) }
 <header>
   <strong id="region">地图</strong>
   <span id="status" role="status">正在连接</span>
+  <button id="sweepBtn" aria-pressed="false">扫图</button>
   <button id="follow" aria-pressed="true">跟随</button>
   <button id="theme" aria-label="切换主题">◐</button>
 </header>
+<div id="sweepBar" hidden>
+  <span id="sweepStats"></span>
+  <button id="sweepVis" aria-pressed="true">显隐</button>
+  <button id="sweepClear">清空</button>
+</div>
 <div id="offline" role="status" hidden>连接已断开</div>
 <section id="sheet" aria-label="点位详情" hidden>
   <div class="detail">
@@ -87,6 +99,10 @@ let state = {}, player = null, following = true, firstFix = true, needsDraw = tr
 let pois = [], categories = {}, selected = null, hits = [], tileLoads = 0, neededTiles = [];
 let moving = false, tap = null, pendingAction = null;
 let stream, retry = 500, poiRequest = 0, poiVersion = -1;
+let sweep = {enabled:false, visible:true, radius_m:100, day:"", strokes:[],
+  stats:{kibo:[0,0], boss:[0,0], egg:[0,0]}};
+let sweepRequest = 0, sweepVersion = -1;
+const sweepCanvas = document.createElement("canvas"), sweepCtx = sweepCanvas.getContext("2d");
 
 // The initial response installs a same-origin cookie for all subsequent requests.
 if (location.search) history.replaceState(null, "", location.pathname);
@@ -99,6 +115,7 @@ $("theme").onclick = () => {
   const current = root.dataset.theme || (systemTheme.matches ? "dark" : "light");
   root.dataset.theme = current === "dark" ? "light" : "dark";
   try { localStorage.setItem("theme", root.dataset.theme); } catch {}
+  needsDraw = true;
 };
 
 function screen(x, y) {
@@ -138,6 +155,7 @@ function useState(next) {
     pois = [];
     categories = {};
     poiVersion = -1;
+    sweepVersion = -1;
   }
   const now = performance.now();
   const previous = next.fix && player && !regionChanged ? markerAt(now) : null;
@@ -154,7 +172,7 @@ function useState(next) {
   $("status").textContent = state.state;
   $("status").dataset.level = state.state === "已定位" ? "ok" :
     /^(搜索中|跟踪中)/.test(state.state) ? "wait" : "off";
-  if (regionChanged) loadPois();
+  if (regionChanged) { loadPois(); loadSweep(); }
   updateSheet();
   needsDraw = true;
 }
@@ -172,11 +190,17 @@ function connect() {
   stream.onopen = () => {
     retry = 500;
     poiVersion = -1;
+    sweepVersion = -1;
     $("offline").hidden = true;
+    if (state.region) loadSweep();
   };
   stream.addEventListener("state", event => useState(JSON.parse(event.data)));
   stream.addEventListener("pois", event => {
     if (Number(event.data) !== poiVersion) loadPois();
+    $("offline").hidden = true;
+  });
+  stream.addEventListener("sweep", event => {
+    if (Number(event.data) !== sweepVersion) loadSweep();
     $("offline").hidden = true;
   });
   stream.onerror = () => {
@@ -209,6 +233,52 @@ async function loadPois() {
     }, 1500);
   }
 }
+function updateSweepUI() {
+  $("sweepBtn").setAttribute("aria-pressed", String(Boolean(sweep.enabled)));
+  $("sweepBtn").textContent = sweep.enabled ? "扫图中" : "扫图";
+  $("sweepVis").setAttribute("aria-pressed", String(Boolean(sweep.visible)));
+  $("sweepVis").textContent = sweep.visible ? "显隐" : "已隐";
+  const st = sweep.stats || {}, kc = st.kibo?.[0] || 0, kt = st.kibo?.[1] || 0;
+  const bc = st.boss?.[0] || 0, bt = st.boss?.[1] || 0;
+  $("sweepStats").textContent = "奇波 " + kc + "/" + kt + " · 首领 " + bc + "/" + bt;
+  $("sweepBar").hidden = !sweep.enabled && !(sweep.strokes && sweep.strokes.length);
+}
+async function loadSweep() {
+  const region = state.region;
+  if (!region) return;
+  const request = ++sweepRequest;
+  try {
+    const response = await fetch("/api/sweep?region=" + encodeURIComponent(region),
+                                 {signal:AbortSignal.timeout?.(5000)});
+    if (!response.ok) throw Error(response.status);
+    const payload = await response.json();
+    if (request !== sweepRequest || region !== state.region) return;
+    sweepVersion = payload.version;
+    sweep = payload;
+    updateSweepUI();
+    needsDraw = true;
+  } catch {
+    if (request === sweepRequest && stream?.readyState === EventSource.OPEN) setTimeout(() => {
+      if (request === sweepRequest) loadSweep();
+    }, 1500);
+  }
+}
+async function sendSweepAction(action) {
+  if (!state.region) return;
+  try {
+    const response = await fetch("/api/sweep", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({region:state.region, action}),
+      signal:AbortSignal.timeout?.(5000)
+    });
+    if (response.status === 202) {
+      setTimeout(loadSweep, 150);
+    }
+  } catch {}
+}
+$("sweepBtn").onclick = () => sendSweepAction("toggle");
+$("sweepVis").onclick = () => sendSweepAction("visibility");
+$("sweepClear").onclick = () => sendSweepAction("clear");
 function iconPath(p) {
   return "/icons/" + (p.done ? "done" : categories[p.category].icon) + ".png?v=" + state.icons;
 }
@@ -319,6 +389,41 @@ async function loadTile(url) {
     needsDraw = true;
   }
 }
+function drawSweep() {
+  if (!sweep.visible || !sweep.strokes || !sweep.strokes.length || !state.m_per_px) return;
+  if (sweepCanvas.width !== canvas.width || sweepCanvas.height !== canvas.height) {
+    sweepCanvas.width = canvas.width;
+    sweepCanvas.height = canvas.height;
+  }
+  sweepCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  sweepCtx.clearRect(0, 0, width, height);
+  const rScreen = ((sweep.radius_m || 100) / state.m_per_px) * zoom;
+  const isLight = (document.documentElement.dataset.theme || (systemTheme.matches ? "dark" : "light")) === "light";
+  const color = isLight ? "#18a878" : "#3fd8a4";
+  sweepCtx.fillStyle = color;
+  sweepCtx.strokeStyle = color;
+  sweepCtx.lineCap = "round";
+  sweepCtx.lineJoin = "round";
+  sweepCtx.lineWidth = Math.max(1, rScreen * 2);
+  for (const stroke of sweep.strokes) {
+    if (!stroke || !stroke.length) continue;
+    if (stroke.length === 1) {
+      sweepCtx.beginPath();
+      sweepCtx.arc(...screen(stroke[0][0], stroke[0][1]), Math.max(.5, rScreen), 0, Math.PI * 2);
+      sweepCtx.fill();
+    } else {
+      sweepCtx.beginPath();
+      sweepCtx.moveTo(...screen(stroke[0][0], stroke[0][1]));
+      for (let i = 1; i < stroke.length; i++) sweepCtx.lineTo(...screen(stroke[i][0], stroke[i][1]));
+      sweepCtx.stroke();
+    }
+  }
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 0.25;
+  ctx.drawImage(sweepCanvas, 0, 0);
+  ctx.restore();
+}
 function drawPins() {
   const cells = new Set(), [left, top] = screen(0, 0);
   const spacing = zoom < .25 ? 28 : 23;
@@ -404,6 +509,7 @@ function frame(now) {
       if (coarse !== level) tileLayer(level);
       for (const url of neededTiles.slice(0, Math.max(0, 6 - tileLoads))) loadTile(url);
     }
+    drawSweep();
     drawPins();
     drawPlayer(marker);
   }

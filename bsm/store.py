@@ -5,15 +5,18 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import uuid
 
-from .mapdata import ROOT
+from .mapdata import ROOT, SIZE
 from .hotkey import parse_hotkey
 
 BEIJING = timezone(timedelta(hours=8))
 EXPORT_KIND = "APbetterMap-progress"
+_DAY_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
+_SWEEP_MAX_POINTS = 20000
 
 
 def beijing_now():
@@ -29,13 +32,18 @@ def overlay_defaults():
             "opacity": .85, "zoom": .5, "exclude_capture": False, "hotkey": "M"}
 
 
+def sweep_defaults():
+    return {"enabled": False, "visible": True, "day": "", "strokes": {}}
+
+
 def defaults():
     return {"done": {}, "markers": {}, "filters": {},
             "collapsed": False, "hide_done": False, "theme": "dark",
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
             "main_topmost": False,
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
-            "zooms": {"main": {}, "overlay": {}}}
+            "zooms": {"main": {}, "overlay": {}},
+            "sweep": sweep_defaults()}
 
 
 def _number(value):
@@ -62,6 +70,47 @@ def _clean_markers(raw):
                     and isinstance(entry.get("name"), str) and _number(entry.get("x")) and _number(entry.get("y"))):
                 kept.append({"id": entry["id"], "name": entry["name"][:60], "x": entry["x"], "y": entry["y"]})
         result[region] = kept
+    return result
+
+
+def _clean_sweep(raw):
+    result = sweep_defaults()
+    if not isinstance(raw, dict):
+        return result
+    for key in ("enabled", "visible"):
+        if isinstance(raw.get(key), bool):
+            result[key] = raw[key]
+    day = raw.get("day")
+    if isinstance(day, str) and (_DAY_PATTERN.fullmatch(day) or day == ""):
+        result["day"] = day
+    strokes = raw.get("strokes")
+    if isinstance(strokes, dict):
+        cleaned = {}
+        for region, reg_strokes in strokes.items():
+            if not isinstance(region, str) or not isinstance(reg_strokes, list):
+                continue
+            kept_strokes = []
+            total = 0
+            for stroke in reg_strokes:
+                if not isinstance(stroke, list):
+                    continue
+                kept_pts = []
+                for pt in stroke:
+                    if total >= _SWEEP_MAX_POINTS:
+                        break
+                    if (isinstance(pt, (list, tuple)) and len(pt) == 2
+                            and _number(pt[0]) and _number(pt[1])):
+                        px = round(min(float(SIZE), max(0.0, float(pt[0]))), 1)
+                        py = round(min(float(SIZE), max(0.0, float(pt[1]))), 1)
+                        kept_pts.append([px, py])
+                        total += 1
+                if kept_pts:
+                    kept_strokes.append(kept_pts)
+                if total >= _SWEEP_MAX_POINTS:
+                    break
+            if kept_strokes:
+                cleaned[region] = kept_strokes
+        result["strokes"] = cleaned
     return result
 
 
@@ -109,6 +158,7 @@ def sanitize(raw):
             if isinstance(table, dict):
                 data["zooms"][view] = {region: float(min(5, max(.08, value))) for region, value in table.items()
                                        if isinstance(region, str) and _number(value)}
+    data["sweep"] = _clean_sweep(raw.get("sweep"))
     return data
 
 

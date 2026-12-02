@@ -163,6 +163,10 @@ class LanServer:
         self.state = {}
         self.points = {}
         self.version = 0
+        self.sweep_data = {}
+        self.sweep_version = 0
+        self._sweep_actions = SimpleQueue()
+        self._sweep_pending = 0
         self.tile = lru_cache(maxsize=300)(encode_tile)
         self.tile_revision = secrets.token_hex(6)
         self.icon_revision = self.tile_revision
@@ -253,6 +257,35 @@ class LanServer:
         with self.lock:
             action = self._actions.get_nowait()
             self._pending -= 1
+            return action
+
+    def publish_sweep(self, region, payload):
+        snapshot = {
+            "enabled": bool(payload.get("enabled", False)),
+            "visible": bool(payload.get("visible", True)),
+            "radius_m": float(payload.get("radius_m", 100.0)),
+            "day": str(payload.get("day", "")),
+            "strokes": [[list(pt) for pt in stroke] for stroke in payload.get("strokes", ()) if stroke],
+            "stats": dict(payload.get("stats", {})),
+        }
+        with self.lock:
+            self.sweep_data[region] = snapshot
+            self.sweep_version += 1
+
+    def enqueue_sweep_action(self, region, action, stopped):
+        if region not in REGIONS or action not in ("toggle", "visibility", "clear"):
+            return 400
+        with self.lock:
+            if self._sweep_pending >= 128 or stopped.is_set():
+                return 503
+            self._sweep_actions.put((region, action))
+            self._sweep_pending += 1
+            return 202
+
+    def next_sweep_action(self):
+        with self.lock:
+            action = self._sweep_actions.get_nowait()
+            self._sweep_pending -= 1
             return action
 
 
@@ -361,6 +394,19 @@ class Handler(BaseHTTPRequestHandler):
                 version = self.lan.version
             self.reply(200, json_bytes(dict(version=version, points=points, categories=categories)),
                        "application/json")
+        elif path == "/api/sweep":
+            region = query.get("region", [""])[0]
+            if region not in REGIONS:
+                self.reply(404)
+                return
+            with self.lan.lock:
+                data = dict(self.lan.sweep_data.get(region, {
+                    "enabled": False, "visible": True, "radius_m": 100.0,
+                    "day": "", "strokes": [], "stats": {"kibo": [0, 0], "boss": [0, 0], "egg": [0, 0]},
+                }))
+                version = self.lan.sweep_version
+            data["version"] = version
+            self.reply(200, json_bytes(data), "application/json")
         elif path == "/events":
             self.events()
         elif match := TILE.fullmatch(path):
@@ -389,7 +435,7 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.authorize()
         if auth is None:
             return
-        if auth[0] != "/api/done":
+        if auth[0] not in ("/api/done", "/api/sweep"):
             self.reply(404)
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -403,6 +449,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.headers.get_content_type() != "application/json":
             self.reply(415)
+            return
+        if auth[0] == "/api/sweep":
+            try:
+                payload = json.loads(self.rfile.read(int(length)))
+                region, action = payload["region"], payload["action"]
+            except (ValueError, TypeError, KeyError, RecursionError):
+                self.reply(400)
+                return
+            if not isinstance(region, str) or not isinstance(action, str):
+                self.reply(400)
+                return
+            self.reply(self.lan.enqueue_sweep_action(region, action, self.server.stopped))
             return
         try:
             payload = json.loads(self.rfile.read(int(length)))
@@ -431,17 +489,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
-            state, version = None, -1
+            state, version, sweep_ver = None, -1, 0
             heartbeat = monotonic() + 15
             while not self.server.stopped.is_set():
                 with self.lan.lock:
                     latest, revision = self.lan.state, self.lan.version
+                    sweep_revision = self.lan.sweep_version
                 if latest != state:
                     self.wfile.write(b"event: state\ndata: " + json_bytes(latest) + b"\n\n")
                     state = latest
                 if revision != version:
                     self.wfile.write(f"event: pois\ndata: {revision}\n\n".encode("ascii"))
                     version = revision
+                if sweep_revision != sweep_ver:
+                    self.wfile.write(f"event: sweep\ndata: {sweep_revision}\n\n".encode("ascii"))
+                    sweep_ver = sweep_revision
                 if monotonic() >= heartbeat:
                     self.wfile.write(b": heartbeat\n\n")
                     heartbeat = monotonic() + 15
