@@ -1,5 +1,5 @@
 """小地图匹配与跟踪。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 
@@ -217,6 +217,20 @@ class Tracker:
         if self.region is None and self.try_last_region and self.last_fix:
             return self.last_fix.region
         return self.region
+
+    def verify_search(self, vote, frame, now, captured, region):
+        verified = None
+        if vote and vote.score >= GLOBAL_SCORE and vote.margin >= GLOBAL_MARGIN:
+            radius = 10 + MAX_SPEED * (now - captured)
+            hit = self.matcher.local(frame, vote, radius)
+            if (hit and hit.score >= TRACK_SCORE
+                    and math.hypot(hit.x - vote.x, hit.y - vote.y) <= radius):
+                verified = replace(hit, score=vote.score, margin=vote.margin)
+        if self.finish_search(verified, now, region):
+            self.anchor = hit, now
+            self.last_fix = hit
+            return hit
+        return None
 
     def finish_search(self, vote, captured, region):
         verifying = (self.candidate is not None

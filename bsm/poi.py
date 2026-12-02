@@ -6,7 +6,9 @@ import gzip
 import heapq
 import json
 import math
+import logging
 import re
+import zlib
 
 from .mapdata import NATIVE, ROOT, SIZE
 
@@ -57,10 +59,36 @@ def enabled(category, filters):
 
 
 def decode(path):
-    match = re.search(r'"([A-Za-z0-9+/=]{100,})"', path.read_text(encoding="utf-8"))
+    return decode_text(path.read_text(encoding="utf-8"))
+
+
+def decode_text(text):
+    match = re.search(r'"(H4sI[A-Za-z0-9+/=]+)"', text)
     if not match:
-        raise ValueError(f"无法解析点位文件 {path}")
-    return json.loads(gzip.decompress(base64.b64decode(match[1])))
+        raise ValueError("无法解析点位文件")
+    try:
+        return json.loads(gzip.decompress(base64.b64decode(match[1])))
+    except (EOFError, zlib.error) as error:
+        raise ValueError("点位文件解压失败") from error
+
+
+def point_entries(payload):
+    points = payload.get("points") if isinstance(payload, dict) else None
+    if not isinstance(points, list):
+        raise ValueError("点位文件缺少有效的 points 列表")
+    return points
+
+
+def valid_point(point):
+    if not isinstance(point, dict):
+        return False
+    location = point.get("map")
+    return (type(point.get("id")) in (str, int)
+            and isinstance(point.get("categoryLabel"), str)
+            and (point.get("displayName") is None or isinstance(point["displayName"], str))
+            and isinstance(location, dict)
+            and all(type(location.get(key)) in (int, float) and abs(location[key]) <= 1e9
+                    for key in ("lng", "lat")))
 
 
 class POIIndex:
@@ -77,9 +105,17 @@ class POIIndex:
         payload = decode(ROOT / "maps" / "poi" / FILES[region])
         # 瓦片区域：8192 画布，y = 8192 - lat；整图区域：先按自身边长翻转，再平移到画布中央。
         _, height, offset = NATIVE.get(region, (None, SIZE, 0))
-        return cls(Point(str(p["id"]), p["displayName"] or p["categoryLabel"],
-                         p["categoryLabel"], p["map"]["lng"] + offset, height - p["map"]["lat"] + offset)
-                   for p in payload["points"] if p["markerType"] != "spawner" and p.get("map"))
+        points = []
+        for p in point_entries(payload):
+            if isinstance(p, dict) and p.get("markerType") == "spawner":
+                continue
+            if not valid_point(p):
+                logging.warning("忽略区域 %s 的无效点位", region)
+                continue
+            points.append(Point(str(p["id"]), p.get("displayName") or p["categoryLabel"],
+                                p["categoryLabel"], p["map"]["lng"] + offset,
+                                height - p["map"]["lat"] + offset))
+        return cls(points)
 
     def search(self, query):
         query = query.strip().casefold()

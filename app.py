@@ -35,6 +35,7 @@ class LiveWorker:
         self.asset_stop = Event()
         self.asset_thread = None
         self.asset_results = SimpleQueue()
+        self.map_retry = Event()
         self.region = region
         self.map_error = None
         self.period = 1 / min(15, max(1, hz))
@@ -137,15 +138,34 @@ class LiveWorker:
             self.status(self.map_error)
         return maps
 
+    def report_missing_assets(self):
+        summary = missing_assets()
+        if any(tile["missing"] for tile in summary["tiles"].values()) or summary["poi"]["missing"]:
+            self.events.put(("assets_missing", summary))
+
+    def reload_requested(self):
+        if self.assets_finished():
+            self.map_retry.clear()
+            return self.refresh_assets()
+        if self.map_retry.is_set():
+            self.map_retry.clear()
+            maps = self.load_maps()
+            self.report_missing_assets()
+            if not maps and self.map_error is None:
+                self.events.put(("loading", "地图文件读取失败：未找到地图瓦片"))
+            return maps
+        return None
+
     def refresh_assets(self):
         maps = self.load_maps()
         if not maps and self.map_error:
             self.events.put(("assets_error", self.map_error))
+            self.report_missing_assets()
             return None
         self.events.put(("assets_ready", None))
-        summary = missing_assets()
-        if any(tile["missing"] for tile in summary["tiles"].values()) or summary["poi"]["missing"]:
-            self.events.put(("assets_missing", summary))
+        self.report_missing_assets()
+        if not maps:
+            self.events.put(("loading", "地图文件读取失败：未找到地图瓦片"))
         return maps
 
     def run(self):
@@ -153,21 +173,14 @@ class LiveWorker:
             # Cache building already discovers usable regions independently,
             # including native maps and regions with partial tile coverage.
             maps = self.load_maps()
-            if self.stop.is_set() or (not maps and self.map_error):
-                return
-            summary = missing_assets()
-            missing = any(tile["missing"] for tile in summary["tiles"].values()) or summary["poi"]["missing"]
-            if missing:
-                self.events.put(("assets_missing", summary))
-            if not maps and missing:
-                self.status("等待下载地图素材")
-                while not maps and not self.stop.wait(.1):
-                    if self.assets_finished():
-                        maps = self.refresh_assets() or {}
             if self.stop.is_set():
                 return
-            if not maps:
-                self.status("未找到地图瓦片")
+            self.report_missing_assets()
+            if not maps and self.map_error is None:
+                self.events.put(("loading", "地图文件读取失败：未找到地图瓦片"))
+            while not maps and not self.stop.wait(.1):
+                maps = self.reload_requested() or {}
+            if self.stop.is_set() or not maps:
                 return
             matcher = Matcher(maps)
             capture = Capture()
@@ -193,13 +206,12 @@ class LiveWorker:
         next_mount_check = 0.0
         last_mount_state = MountState()
         while not self.stop.is_set():
+            refreshed = self.reload_requested()
+            if refreshed:
+                matcher = Matcher(refreshed)
+                tracker = Tracker(matcher, tracker.region)
+                epoch += 1
             start = perf_counter()
-            if self.assets_finished():
-                refreshed = self.refresh_assets()
-                if refreshed:
-                    matcher = Matcher(refreshed)
-                    tracker = Tracker(matcher, tracker.region)
-                    epoch += 1
             try:
                 while True:
                     generation, region = self.selection.get_nowait()
@@ -222,6 +234,9 @@ class LiveWorker:
                 frame, capture_state = None, "抓屏失败"
             snapshot = capture.window_snapshot
             if snapshot != previous_window:
+                if snapshot[0] != previous_window[0]:
+                    tracker = Tracker(matcher, tracker.region)
+                    epoch += 1
                 previous_window = snapshot
                 self.events.put(("roi", snapshot))
             was_visible = tracker.visible
@@ -233,12 +248,10 @@ class LiveWorker:
                 try:
                     vote, elapsed = future.result()
                     logging.debug("全图搜索 %.1f 毫秒", elapsed)
-                    if request_epoch == epoch and start-sample_time <= 1.2:
-                        acquired = tracker.finish_search(vote, sample_time, scope)
-                        if acquired:
-                            # The vote belongs to an older frame. Track forward
-                            # before pairing its position with the current heading.
-                            fix, state, _ = tracker.step(frame, start)
+                    if request_epoch == epoch and tracker.visible and start-sample_time <= 5:
+                        fix = tracker.verify_search(vote, frame, start, sample_time, scope)
+                        if fix:
+                            state = "已定位"
                 except Exception:
                     logging.exception("全图搜索失败")
                 pending = None
@@ -391,6 +404,8 @@ def main():
     settings = load()
     from bsm.hotkey import GlobalHotkey
     hotkey = GlobalHotkey()
+    done_hotkey = GlobalHotkey(binding_id=2)
+    sweep_hotkey = GlobalHotkey(binding_id=3)
     try:
         from bsm.capture import foreground
         previous = foreground()  # 启动前的前台窗口（通常是游戏），稍后还给它
@@ -411,16 +426,21 @@ def main():
         if startup_error:
             worker.events.put(("loading", startup_error))
             worker.status(startup_error)
-        else:
-            Thread(target=worker.run, daemon=True, name="地图定位").start()
-        window = MapWindow(root, settings, worker, make_lan, hotkey)
+        Thread(target=worker.run, daemon=True, name="地图定位").start()
+        window = MapWindow(root, settings, worker, make_lan, hotkey, done_hotkey, sweep_hotkey)
         window.show(previous)
-        hotkey.start(window.overlay.settings["hotkey"], {"sweep_switch": "S"})
+        if not hotkey.start(window.overlay.settings["hotkey"]):
+            window.overlay_key_notice.set("快捷键被占用")
+        if not done_hotkey.start(window.overlay.settings["done_hotkey"]):
+            window.done_key_notice.set("快捷键被占用")
+        sweep_hotkey.start("S")
         root.mainloop()
     except Exception:
         logging.exception("蓝原更好的地图启动失败")
     finally:
         hotkey.stop()
+        done_hotkey.stop()
+        sweep_hotkey.stop()
 
 
 if __name__ == "__main__":

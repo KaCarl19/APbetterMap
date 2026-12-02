@@ -32,10 +32,23 @@ def tile_pixel(x, y, px=0, py=0):
     return ((x + 16) * 256 + px, (y + 16) * 256 + py)
 
 
-@lru_cache(maxsize=64)
 def read_tile(path):
-    image = read_image(path) if path.is_file() else None
-    return image if image is not None and image.shape == (256, 256, 3) else None
+    try:
+        return _read_tile(path)
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=64)
+def _read_tile(path):
+    image = read_image(path)
+    if image is None or image.shape != (256, 256, 3) or image.dtype != np.uint8:
+        raise OSError(f"无法解码地图瓦片或尺寸不符：{path}")
+    return image
+
+
+def clear_tiles():
+    _read_tile.cache_clear()
 
 
 def tile_paths(root, region):
@@ -81,10 +94,14 @@ def ensure_native_tiles(root=ROOT / "maps", regions=None):
         count = size // 256
         names = [target / f"{first + i}_{first + j}.png" for j in range(count) for i in range(count)]
         mtime = source.stat().st_mtime_ns
-        if all(n.is_file() and n.stat().st_mtime_ns >= mtime for n in names):
+        if all(n.is_file() and n.stat().st_mtime_ns >= mtime
+               and (tile := read_image(n)) is not None and tile.shape == (256, 256, 3)
+               for n in names):
             continue
+        (root / "cache" / f"{region}.json").unlink(missing_ok=True)
         image = read_image(source, cv2.IMREAD_UNCHANGED)
-        if image is None or image.shape[0] != size or image.shape[1] != size:
+        if (image is None or image.shape[:2] != (size, size) or image.dtype != np.uint8
+                or (image.ndim != 2 and image.shape[2] not in (3, 4))):
             raise OSError(f"无法解码原始地图或尺寸不符：{source}")
         if image.ndim == 2:
             image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
@@ -96,7 +113,7 @@ def ensure_native_tiles(root=ROOT / "maps", regions=None):
             for i in range(count):
                 tile = image[j * 256:(j + 1) * 256, i * 256:(i + 1) * 256]
                 imwrite_any(target / f"{first + i}_{first + j}.png", tile)
-        read_tile.cache_clear()
+        clear_tiles()
 
 
 def _drop_full_resolution(cache, region):
@@ -163,15 +180,25 @@ class MapData:
         self.region = region
         self.cache = cache
         self.tiles = cache.parent / "tiles" / region
+        try:
+            self._load_cache()
+        except OSError:
+            (cache / f"{region}.json").unlink(missing_ok=True)
+            build_maps(cache.parent, regions=[region])
+            self._load_cache()
+
+    def _load_cache(self):
         self.display = {}
         self.levels = {}
         for factor in LEVELS:
-            image, mask = cache_paths(cache, region, factor)
-            bgr = read_image(image)
-            if bgr is None:
+            image, mask = cache_paths(self.cache, self.region, factor)
+            size = SIZE // factor
+            bgr = read_image(image, cv2.IMREAD_UNCHANGED)
+            if bgr is None or bgr.shape != (size, size, 3) or bgr.dtype != np.uint8:
                 raise OSError(f"无法解码地图缓存：{image}")
-            coverage = read_image(mask, cv2.IMREAD_GRAYSCALE)
-            if coverage is None:
+            coverage = read_image(mask, cv2.IMREAD_UNCHANGED)
+            if (coverage is None or coverage.shape != (size, size)
+                    or coverage.dtype != np.uint8):
                 raise OSError(f"无法解码地图遮罩缓存：{mask}")
             self.display[factor] = bgr
             x, y, w, h = cv2.boundingRect(coverage)

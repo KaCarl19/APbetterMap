@@ -1,6 +1,8 @@
 """Inventory and opt-in downloads for third-party map assets."""
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
+from io import BytesIO
+import logging
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
@@ -9,9 +11,12 @@ from time import monotonic
 from urllib.error import HTTPError
 from urllib.request import urlopen
 import zipfile
+from xml.etree import ElementTree
+
+from PIL import Image
 
 from .mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS
-from .poi import FILES
+from .poi import FILES, decode_text, point_entries, valid_point
 
 TILE_BASE = "https://wiki-dev-patch-oss.oss-cn-hangzhou.aliyuncs.com/res/ap/map"
 POI_BASE = "https://promilia.wiki/interactive-map"
@@ -44,17 +49,50 @@ def _marker(path):
     return path.with_suffix(path.suffix + ".404")
 
 
+def _valid(path, data):
+    try:
+        if path.suffix == ".404":
+            return not data
+        if path.suffix == ".js":
+            points = point_entries(decode_text(data.decode("utf-8")))
+            return all(isinstance(p, dict) and (p.get("markerType") == "spawner"
+                       or valid_point(p)) for p in points)
+        if path.suffix == ".svg":
+            return ElementTree.fromstring(data).tag == "{http://www.w3.org/2000/svg}svg"
+        with Image.open(BytesIO(data)) as image:
+            if path.suffix == ".webp":
+                size = next((size for name, size, _ in NATIVE.values() if path.name == name), 0)
+                correct = image.format == "WEBP" and image.size == (size, size)
+            elif path.parent.name == "icons":
+                correct = image.format == "PNG" and max(image.size) == 81
+            else:
+                correct = image.format == "PNG" and image.size == (256, 256)
+            if correct:
+                image.load()
+            return correct
+    except (OSError, ValueError, SyntaxError, EOFError, ElementTree.ParseError,
+            Image.DecompressionBombError, OverflowError):
+        return False
+
+
+def _present(path):
+    try:
+        return _valid(path, path.read_bytes())
+    except OSError:
+        return False
+
+
 def missing_assets(root=ROOT / "maps"):
     tiles = {}
     for region in TILE_REGIONS:
         paths = [path for path, _ in _tiles(root, region)]
-        present = sum(path.is_file() for path in paths)
-        marked = sum(not path.is_file() and _marker(path).is_file() for path in paths)
+        present = sum(_present(path) for path in paths)
+        marked = sum(not path.is_file() and _present(_marker(path)) for path in paths)
         tiles[region] = {"present": present, "expected": len(paths), "marked": marked,
                          "missing": len(paths) - present - marked}
     paths = [path for path, _ in _pois(root)]
     missing = [(path.relative_to(root / "poi") if path.is_relative_to(root / "poi")
-                else path.relative_to(root)).as_posix() for path in paths if not path.is_file()]
+                else path.relative_to(root)).as_posix() for path in paths if not _present(path)]
     return {"tiles": tiles, "poi": {"present": len(paths) - len(missing),
                                      "expected": len(paths), "missing": missing}}
 
@@ -89,11 +127,15 @@ def _fetch(path, url, tile, stop_event):
         try:
             with urlopen(url, timeout=20 if tile else 30) as response:
                 data = response.read()
+            if not stop_event.is_set() and not _valid(path, data):
+                raise OSError(f"下载的地图素材无效：{path.name}")
         except (OSError, HTTPException) as error:
             if tile and isinstance(error, HTTPError) and error.code == 404:
                 error.close()
                 if not stop_event.is_set():
                     _write(_marker(path), b"")
+                    if path.is_file() and not _present(path):
+                        path.unlink(missing_ok=True)
                 return 0
             if isinstance(error, HTTPError):
                 error.close()
@@ -114,10 +156,10 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
     """Report completed missing files (including confirmed absent tiles), then return new files."""
     groups = {
         region: [(path, url) for path, url in _tiles(root, region)
-                 if not path.is_file() and not _marker(path).is_file()]
+                 if not _present(path) and (path.is_file() or not _present(_marker(path)))]
         for region in regions
     }
-    pois = [(path, url) for path, url in _pois(root) if not path.is_file()] if include_poi else []
+    pois = [(path, url) for path, url in _pois(root) if not _present(path)] if include_poi else []
     total = sum(map(len, groups.values())) + len(pois)
     done = new_files = 0
     lock = Lock()
@@ -215,9 +257,13 @@ def download_bundle(progress, stop_event, *, root=ROOT / "maps", release=None, o
                 if not _BUNDLE_MEMBER.fullmatch(name) or member.file_size > 20_000_000:
                     continue  # 白名单之外的条目（说明文件、异常路径）一律跳过
                 target = root / name[len("maps/"):]
-                if target.is_file():
+                if _present(target):
                     continue
-                _write(target, bundle_zip.read(member))
+                data = bundle_zip.read(member)
+                if not _valid(target, data):
+                    logging.warning("忽略无效的素材包文件：%s", name)
+                    continue
+                _write(target, data)
                 written += 1
         return written
     finally:

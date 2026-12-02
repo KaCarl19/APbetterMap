@@ -97,6 +97,7 @@ const systemTheme = matchMedia("(prefers-color-scheme: dark)");
 let width = 1, height = 1, dpr = 1, zoom = .05, cx = SIZE / 2, cy = SIZE / 2;
 let state = {}, player = null, following = true, firstFix = true, needsDraw = true;
 let pois = [], categories = {}, selected = null, hits = [], tileLoads = 0, neededTiles = [];
+const visibleTiles = new Set();
 let moving = false, tap = null, pendingAction = null;
 let stream, retry = 500, poiRequest = 0, poiVersion = -1;
 let sweep = {enabled:false, visible:true, auto_switch:false, switch_interval:2.8, auto_sprint:false,
@@ -350,6 +351,7 @@ function tileLayer(level) {
   const lastY = Math.min(count - 1, Math.floor((height - top) / span));
   for (let y = firstY; y <= lastY; y++) for (let x = firstX; x <= lastX; x++) {
     const url = "/tiles/" + state.region + "/" + level + "/" + x + "_" + y + ".jpg?v=" + state.tiles;
+    visibleTiles.add(url);
     const tile = tiles.get(url);
     if (!tile || (tile.retry && tile.retry <= performance.now())) {
       neededTiles.push(url);
@@ -390,7 +392,6 @@ async function loadTile(url) {
     setTimeout(() => { needsDraw = true; }, 3050);
   } finally {
     tileLoads--;
-    while (tiles.size > 128) tiles.delete(tiles.keys().next().value);
     needsDraw = true;
   }
 }
@@ -430,6 +431,13 @@ function drawSweep() {
   ctx.globalAlpha = 0.25;
   ctx.drawImage(sweepCanvas, 0, 0);
   ctx.restore();
+}
+function trimTiles() {
+  if (tiles.size <= 128) return;
+  for (const key of tiles.keys()) {
+    if (!visibleTiles.has(key)) tiles.delete(key);
+    if (tiles.size <= 128) break;
+  }
 }
 function drawPins() {
   const cells = new Set(), [left, top] = screen(0, 0);
@@ -509,6 +517,7 @@ function frame(now) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
     neededTiles = [];
+    visibleTiles.clear();
     if (state.map_ready) {
       const level = Math.max(0, Math.min(5, Math.floor(Math.log2(1 / (zoom * dpr)))));
       const coarse = Math.min(5, level + 2);
@@ -516,6 +525,7 @@ function frame(now) {
       if (coarse !== level) tileLayer(level);
       for (const url of neededTiles.slice(0, Math.max(0, 6 - tileLoads))) loadTile(url);
     }
+    trimTiles();
     drawSweep();
     drawPins();
     drawPlayer(marker);

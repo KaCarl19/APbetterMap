@@ -96,8 +96,8 @@ def game_title_fallback(title, class_name, width, height):
 
 
 def find_game():
-    selected = []
-    fallback = []
+    candidates = []
+    front = foreground()
     checked = {}
     path = c.create_unicode_buffer(32768)
     title = c.create_unicode_buffer(512)
@@ -105,7 +105,7 @@ def find_game():
 
     @enum_proc
     def visit(hwnd, _):
-        if not visible(hwnd):
+        if not visible(hwnd) or iconic(hwnd):
             return True
         pid = w.DWORD()
         window_pid(hwnd, c.byref(pid))
@@ -121,19 +121,19 @@ def find_game():
                     close_handle(handle)
             checked[pid.value] = game
         rect = w.RECT()
-        if not client_rect(hwnd, c.byref(rect)):
+        if not client_rect(hwnd, c.byref(rect)) or rect.right <= 0 or rect.bottom <= 0:
             return True
         area = rect.right * rect.bottom
         if checked[pid.value]:
-            selected.append((area, hwnd))
+            candidates.append((hwnd == front, area, hwnd))
         elif window_title(hwnd, title, len(title)) and title.value == "AzurPromilia":
             if (window_class(hwnd, class_name, len(class_name))
                     and game_title_fallback(title.value, class_name.value, rect.right, rect.bottom)):
-                fallback.append((area, hwnd))
+                candidates.append((hwnd == front, area, hwnd))
         return True
 
     enum_windows(visit, 0)
-    return max(selected or fallback, default=(0, None))[1]
+    return max(candidates, default=(False, 0, None))[2]
 
 
 def window_client(hwnd):

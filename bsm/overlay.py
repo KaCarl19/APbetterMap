@@ -85,6 +85,7 @@ class OverlayWindow:
         self.last_fix = None
         self.draw_key = self.crop_key = self.chrome_key = None
         self.next_draw = 0
+        self.toast = None
 
     def create(self):
         window = self.window = tk.Toplevel(self.master, takefocus=False)
@@ -101,6 +102,10 @@ class OverlayWindow:
         self.hint_bg = canvas.create_rectangle(0, 0, 0, 0, width=0)
         self.hint = canvas.create_text(0, 0, anchor="sw", justify="left", font=("Microsoft YaHei UI", 9))
         self.grip = canvas.create_line(0, 0, 0, 0, width=2)
+
+        self.toast_bg = canvas.create_rectangle(0, 0, 0, 0, width=0, state="hidden")
+        self.toast_text = canvas.create_text(0, 0, justify="center", state="hidden",
+                                             font=("Microsoft YaHei UI", 9))
 
         # Tk_MapWindow creates the native wrapper and leaves it hidden in WithdrawnState.
         version = tk.TkVersion
@@ -281,6 +286,28 @@ class OverlayWindow:
             self.rect, self.shown = rect, True
         self.draw_chrome(*rect[2:], fix is None)
         self.draw(now, *rect[2:], fix is None, maps, pins, revision, sweep_mask=sweep_mask)
+
+        self.draw_toast(now, *rect[2:])
+
+    def show_toast(self, message, deadline):
+        if self.shown:
+            self.toast = message, deadline
+
+    def draw_toast(self, now, width, height):
+        canvas = self.canvas
+        if self.toast and now < self.toast[1]:
+            canvas.coords(self.toast_text, width / 2, height / 2)
+            canvas.itemconfigure(self.toast_text, text=self.toast[0], width=width - 24,
+                                 fill=C.TEXT, state="normal")
+            left, top, right, bottom = canvas.bbox(self.toast_text)
+            canvas.coords(self.toast_bg, left - 6, top - 4, right + 6, bottom + 4)
+            canvas.itemconfigure(self.toast_bg, fill=C.PANEL, state="normal")
+            canvas.tag_raise(self.toast_bg)
+            canvas.tag_raise(self.toast_text)
+        else:
+            self.toast = None
+            canvas.itemconfigure(self.toast_bg, state="hidden")
+            canvas.itemconfigure(self.toast_text, state="hidden")
 
     def prepare_to_show(self):
         if not self.hwnd:

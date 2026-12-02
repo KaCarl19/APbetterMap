@@ -19,16 +19,16 @@ from .autoswitch import AutoSprint, AutoSwitcher, is_elevated_mismatch
 from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
                       suppress_startup_activation)
 from .config import save
-from .hotkey import parse_hotkey
+from .hotkey import GlobalHotkey, parse_hotkey
 from .imageio import imread_any
 from .kibo_catch import CatchMonitor
-from .mapdata import REGIONS, ROOT, SIZE
+from .mapdata import clear_tiles, REGIONS, ROOT, SIZE
 from .mount import MountState
 from .overlay import OverlayWindow, WARNING
 from .poi import Point, direction, enabled
 from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
                      viewport_image)
-from .store import DRAW_COLORS, UserStore, overlay_defaults
+from .store import DRAW_COLORS, MAX_STROKES, ROUTE_LIMIT_NOTICE, UserStore, overlay_defaults
 from .drawing import new_stroke
 from .sweep import (SWEEP_FOOT_RADIUS_METERS, SWEEP_RADIUS_METERS, SweepTracker,
                     delete_catch_image, save_catch_image)
@@ -64,18 +64,40 @@ def geometry_on_screen(geometry):
         return True
 
 
+DONE_RADIUS_METERS = 20
+DONE_UNDO_SECONDS = 10
+DONE_FEEDBACK_MS = 2000
+
+
+def nearest_done_candidate(index, fix, region, filters, done):
+    meters = METERS_PER_PIXEL.get(region)
+    if index is None or fix is None or fix.region != region or meters is None:
+        return None
+    nearby = index.nearby(fix.x, fix.y, {**filters, "自定义标记": False}, done, limit=1)
+    if nearby:
+        point, pixels, _ = nearby[0]
+        distance = pixels * meters
+        if distance <= DONE_RADIUS_METERS:
+            return point, distance
+    return None
+
+
 class MapWindow:
-    def __init__(self, root, settings, worker, lan_factory, hotkey):
+    def __init__(self, root, settings, worker, lan_factory, hotkey, done_hotkey=None, sweep_hotkey=None):
         self.root, self.settings, self.worker = root, settings, worker
         self.store = UserStore()
         self.sweep_draw_key = None
         self.hotkey = hotkey
+        self.done_hotkey = done_hotkey if done_hotkey is not None else GlobalHotkey(binding_id=2)
+        self.sweep_hotkey = sweep_hotkey
+        self.last_hotkey_mark = self.done_flash = self.done_feedback_timer = None
         self.overlay = OverlayWindow(root, self.store.data["overlay"], self.overlay_changed)
         self.overlay.lines = lambda region: self.store.data["drawings"].get(region, ())
         self.overlay_snapshot = (None, None, None)
         self.overlay_revision = 0
         self.draw_mode = None          # None / "pen" / "eraser"：画线模式
         self.pen_color = DRAW_COLORS[0]
+        self.route_limit_until = 0
         self.stroke = None             # 正在画的一笔（地图坐标）
         self.stroke_items = []         # 正在画的一笔在画布上的临时线
         self.drawing_items = {}        # 线 id -> (阴影线, 彩色线)
@@ -213,10 +235,18 @@ class MapWindow:
         tk.Frame(root, height=1, bg=C.BORDER).pack(fill="x")
 
         self.status = tk.StringVar(value="正在检查地图缓存")
+        self.done_feedback = tk.StringVar()
+        display = tk.StringVar(value=self.status.get())
+
+        def update_status(*_):
+            display.set(self.done_feedback.get() or self.status.get())
+
+        self.status.trace_add("write", update_status)
+        self.done_feedback.trace_add("write", update_status)
         status_bar = tk.Frame(root, bg=C.STATUS)
         status_bar.pack(side="bottom", fill="x")
         tk.Frame(status_bar, height=1, bg=C.BORDER).pack(fill="x")
-        ttk.Label(status_bar, textvariable=self.status, padding=(10, 4), style="Status.TLabel").pack(
+        ttk.Label(status_bar, textvariable=display, padding=(10, 4), style="Status.TLabel").pack(
             side="left")
         self.lan_status = tk.StringVar()
         ttk.Label(status_bar, textvariable=self.lan_status, style="Status.TLabel").pack(side="left")
@@ -250,6 +280,7 @@ class MapWindow:
         c = self.canvas
         self.map_item = c.create_image(0, 0, anchor="nw")
         self.trail_items = []
+        self.done_ring = c.create_oval(0, 0, 0, 0, width=3, state="hidden")
         self.ring = c.create_oval(0, 0, 0, 0, outline=C.ACCENT, width=2, state="hidden")
         self.player = c.create_image(0, 0, state="hidden")
         self.player_photos = {}
@@ -279,6 +310,7 @@ class MapWindow:
         root.bind("<KeyPress-h>", self.hide_key)
         root.bind("<KeyPress-s>", self.sweep_key)
         root.bind("<KeyPress-S>", self.sweep_key)
+        root.bind("<space>", self.done_space)
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.report_callback_exception = self.callback_error
         root.after(40, self.poll)
@@ -559,7 +591,10 @@ class MapWindow:
         self.refresh_extras()
         self.layers_changed()
         self.select_point(None)
-        self.status.set(f"已导入进度：新增 {done} 个完成记录、{markers} 个自定义标记")
+        if self.store.import_routes_full:
+            self.show_route_limit()
+        else:
+            self.status.set(f"已导入进度：新增 {done} 个完成记录、{markers} 个自定义标记")
 
     def schedule_save(self):
         if self.save_pending is None:
@@ -671,6 +706,8 @@ class MapWindow:
                 distance = math.hypot(point.x-self.fix.x, point.y-self.fix.y)
                 lines.append(f"距离 {distance*meters:.0f} 米" if meters else f"距离 {distance:.0f}")
             lines.append(f"坐标 {point.x:.0f}, {point.y:.0f}")
+            if point.category != "自定义标记":
+                lines.append("空格：取消完成" if is_done else "空格：标记完成")
             self.detail.set("\n".join(lines))
             if point.category == "自定义标记":
                 self.rename_button.pack(side="left")
@@ -690,9 +727,73 @@ class MapWindow:
     def toggle_selected(self):
         point = self.selected
         if point and point.category != "自定义标记":
-            is_done = self.store.toggle(self.region, point.id)
-            self.undo_stack.append((self.region, point.id, not is_done))
-            self.refresh_completion(is_done)
+            self.toggle_completion(point)
+
+    def toggle_completion(self, point):
+        is_done = point.id not in self.done
+        self.store.set_done(self.region, point.id, is_done)
+        self.undo_stack.append((self.region, point.id, not is_done))
+        self.schedule_save()
+        self.refresh_completion(is_done and self.selected == point)
+
+    def done_space(self, event):
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, Pill, DarkList)):
+            return None
+        if self.selected and self.selected.category != "自定义标记":
+            self.toggle_selected()
+            return "break"
+        return None
+
+    def mark_nearby_done(self, now):
+        if self.fix is None or self.fix.region != self.region:
+            self.show_done_feedback("还没定位到角色", now)
+            return
+        candidate = nearest_done_candidate(self.pois.get(self.region), self.fix, self.region,
+                                           self.store.data["filters"], self.done)
+        if candidate:
+            point, distance = candidate
+            self.toggle_completion(point)
+            self.last_hotkey_mark = now, self.undo_stack[-1], point
+            self.show_done_feedback(f"✓ 已完成：{point.name}（{distance:.0f} 米）", now, point)
+            return
+        if self.undo_hotkey_mark(now):
+            return
+        self.show_done_feedback(f"附近 {DONE_RADIUS_METERS} 米内没有未完成的点", now)
+
+    def undo_hotkey_mark(self, now):
+        if self.last_hotkey_mark is None:
+            return False
+        marked_at, entry, point = self.last_hotkey_mark
+        if now - marked_at > DONE_UNDO_SECONDS or entry[0] != self.region or point.id not in self.done:
+            return False
+        for index in range(len(self.undo_stack) - 1, -1, -1):
+            change = self.undo_stack[index]
+            if change is entry:
+                del self.undo_stack[index]
+                self.last_hotkey_mark = None
+                self.store.set_done(self.region, point.id, False)
+                self.schedule_save()
+                self.refresh_completion(False)
+                self.show_done_feedback(f"已取消完成：{point.name}", now, point)
+                return True
+            if change[:2] == entry[:2]:
+                break
+        return False
+
+    def show_done_feedback(self, message, now, point=None):
+        if self.done_feedback_timer is not None:
+            self.root.after_cancel(self.done_feedback_timer)
+        self.done_feedback.set(message)
+        self.overlay.show_toast(message, now + DONE_FEEDBACK_MS / 1000)
+        self.done_flash = (self.region, point) if point else None
+        self.request_draw()
+        self.done_feedback_timer = self.root.after(DONE_FEEDBACK_MS, self.clear_done_feedback)
+
+    def clear_done_feedback(self):
+        self.done_feedback_timer = None
+        self.done_feedback.set("")
+        self.done_flash = None
+        self.request_draw()
 
     def undo_last(self):
         """撤销最近一次“标记完成 / 取消完成”（电脑或手机上的操作都算）；画线模式下撤销画线。"""
@@ -864,10 +965,16 @@ class MapWindow:
             self.loading_text = tk.Label(card, bg=C.PANEL, fg=C.MUTED, justify="left",
                                          font=("Microsoft YaHei UI", 10), wraplength=360)
             self.loading_text.pack(anchor="w", pady=(6, 0))
-        self.loading_title.configure(text="地图加载失败" if text.startswith("地图文件读取失败") else "正在准备地图…")
+            self.loading_retry = Pill(card, self.worker.map_retry.set, "重试", background=C.PANEL)
+        failed = text.startswith("地图文件读取失败")
+        self.loading_title.configure(text="地图加载失败" if failed else "正在准备地图…")
+        if failed:
+            self.loading_retry.pack(anchor="w", pady=(6, 0))
+        else:
+            self.loading_retry.pack_forget()
         self.loading_text.configure(text=text)
         # 地图已经有一张能显示了，就把卡片挪到角落，不挡地图
-        if self.maps:
+        if self.maps or self.assets_card.winfo_manager():
             card.place(relx=1, rely=1, x=-12, y=-12, anchor="se")
         else:
             card.place(relx=.5, rely=.5, anchor="center")
@@ -1402,6 +1509,9 @@ class MapWindow:
     def press(self, event):
         self.canvas.focus_set()
         if self.draw_mode == "pen":
+            if len(self.drawings()) >= MAX_STROKES:
+                self.show_route_limit()
+                return
             self.stroke = [list(self.map_coords(event))]
             return
         if self.draw_mode == "eraser":
@@ -1550,6 +1660,8 @@ class MapWindow:
         self.overlay_enabled = tk.BooleanVar(value=cfg["enabled"])
         self.overlay_excluded = tk.BooleanVar(value=cfg["exclude_capture"])
         self.overlay_letter = tk.StringVar(value=cfg["hotkey"])
+        self.done_letter = tk.StringVar(value=cfg["done_hotkey"])
+        self.done_key_notice = tk.StringVar()
         self.overlay_opacity = tk.StringVar()
         self.overlay_zoom_text = tk.StringVar()
         self.overlay_key_notice = tk.StringVar()
@@ -1596,15 +1708,19 @@ class MapWindow:
                                            background=C.PANEL)
         self.overlay_exclude_button.pack(side="left")
         label(line, "  开启后录屏 / 直播也看不到悬浮窗", muted=True).pack(side="left")
-        line = row()
-        label(line, "开关快捷键  Ctrl + Alt +").pack(side="left")
-        entry = tk.Entry(line, width=3, textvariable=self.overlay_letter, bg=C.FIELD, fg=C.TEXT,
-                         insertbackground=C.TEXT, relief="flat", justify="center",
-                         font=("Microsoft YaHei UI", 10))
-        entry.pack(side="left", padx=6, ipady=3)
-        entry.bind("<Return>", self.apply_overlay_key)
-        Pill(line, self.apply_overlay_key, "应用", compact=True, background=C.PANEL).pack(side="left")
-        label(card, variable=self.overlay_key_notice, muted=True).pack(anchor="w")
+        for title, variable, apply, notice in (
+            ("开关快捷键", self.overlay_letter, self.apply_overlay_key, self.overlay_key_notice),
+            ("标记完成快捷键", self.done_letter, self.apply_done_key, self.done_key_notice),
+        ):
+            line = row()
+            label(line, f"{title}  Ctrl + Alt +").pack(side="left")
+            entry = tk.Entry(line, width=3, textvariable=variable, bg=C.FIELD, fg=C.TEXT,
+                             insertbackground=C.TEXT, relief="flat", justify="center",
+                             font=("Microsoft YaHei UI", 10))
+            entry.pack(side="left", padx=6, ipady=3)
+            entry.bind("<Return>", apply)
+            Pill(line, apply, "应用", compact=True, background=C.PANEL).pack(side="left")
+            label(card, variable=notice, muted=True).pack(anchor="w")
         Pill(card, self.close_overlay_card, "关闭", background=C.PANEL).pack(anchor="w", pady=(6, 0))
         self.sync_overlay_controls()
 
@@ -1678,15 +1794,26 @@ class MapWindow:
         self.overlay_changed()
 
     def apply_overlay_key(self, _=None):
-        letter = parse_hotkey(self.overlay_letter.get())
+        MapWindow.apply_hotkey_letter(self, "hotkey", "done_hotkey",
+                                      self.overlay_letter, self.overlay_key_notice, self.hotkey)
+
+    def apply_done_key(self, _=None):
+        MapWindow.apply_hotkey_letter(self, "done_hotkey", "hotkey",
+                                      self.done_letter, self.done_key_notice, self.done_hotkey)
+
+    def apply_hotkey_letter(self, key, other, variable, notice, binding):
+        cfg = self.overlay.settings
+        letter = parse_hotkey(variable.get())
         if letter is None:
-            self.overlay_key_notice.set("请输入一个英文字母")
+            notice.set("请输入一个英文字母")
             return
-        self.overlay_letter.set(letter)
-        self.overlay.settings["hotkey"] = letter
-        self.overlay_key_notice.set("")
-        if self.hotkey is not None:
-            self.hotkey.start(letter, {"sweep_switch": "S"})
+        if letter == cfg.get(other) or not binding.start(letter):
+            variable.set(cfg[key])
+            notice.set("快捷键被占用")
+            return
+        variable.set(letter)
+        cfg[key] = letter
+        notice.set("")
         self.overlay_changed()
 
     def toggle_topmost(self):
@@ -1699,26 +1826,32 @@ class MapWindow:
     def poll_overlay(self, now):
         while self.hotkey is not None:
             try:
-                event = self.hotkey.events.get_nowait()
+                self.hotkey.events.get_nowait()
             except Empty:
                 break
-            if event == "conflict":
-                self.overlay_key_notice.set("快捷键被其他软件占用")
-            elif event == "sweep_switch":
-                if self.sweep.auto_switch or self.sweep.auto_sprint:
-                    self.sweep.set_auto_switch(False)
-                    self.sweep.set_auto_sprint(False)
-                    self.on_sweep_changed(force_list=False)
-                    self.status.set("已暂停自动切人与自动冲刺")
-                else:
-                    self.toggle_auto_switch()
-                    self.status.set("已开启自动切人")
-            elif event == "sweep_switch_conflict":
-                pass
-            elif self.overlay.editing:
+            if self.overlay.editing:
                 self.overlay.set_editing(False, now)
             else:
                 self.set_overlay_enabled(not self.overlay.settings["enabled"])
+        while self.done_hotkey is not None:
+            try:
+                self.done_hotkey.events.get_nowait()
+            except Empty:
+                break
+            self.mark_nearby_done(now)
+        while self.sweep_hotkey is not None:
+            try:
+                self.sweep_hotkey.events.get_nowait()
+            except Empty:
+                break
+            if self.sweep.auto_switch or self.sweep.auto_sprint:
+                self.sweep.set_auto_switch(False)
+                self.sweep.set_auto_sprint(False)
+                self.on_sweep_changed(force_list=False)
+                self.status.set("已暂停自动切人与自动冲刺")
+            else:
+                self.toggle_auto_switch()
+                self.status.set("已开启自动切人")
         fix_region = self.overlay.last_fix[0] if self.overlay.last_fix else self.region
         sweep_mask = self.sweep.mask(fix_region) if self.sweep.visible else None
         self.overlay.update(now, self.overlay_snapshot, self.fix, self.heading, self.maps,
@@ -1731,9 +1864,8 @@ class MapWindow:
             notices.append("无法开启对截屏隐身")
         if self.overlay.failed:
             notices.append("无法创建悬浮窗")
-        key_notice = self.overlay_key_notice.get()
-        if key_notice == "快捷键被其他软件占用":
-            notices.append(key_notice)
+        if "快捷键被占用" in (self.overlay_key_notice.get(), self.done_key_notice.get()):
+            notices.append("快捷键被占用")
         notice = " · ".join(notices)
         if notice != self.overlay_notice.get():
             self.overlay_notice.set(notice)
@@ -1940,6 +2072,10 @@ class MapWindow:
     def place_assets_card(self):
         width = self.canvas.winfo_width()
         self.assets_card.place(relx=.5, rely=.5, anchor="center", width=min(400, max(230, width-16)))
+        self.assets_card.lift()
+        loading = getattr(self, "loading_card", None)
+        if loading and loading.winfo_manager():
+            loading.place_configure(relx=1, rely=1, x=-12, y=-12, anchor="se")
 
     def show_assets(self, summary):
         tiles = any(tile["missing"] for tile in summary["tiles"].values())
@@ -2014,6 +2150,7 @@ class MapWindow:
                 elif event == "assets_error":
                     self.asset_error(payload)
                 elif event == "assets_ready":
+                    clear_tiles()
                     self.overlay_revision += 1
                     self.assets_busy = False
                     self.assets_card.place_forget()
@@ -2024,12 +2161,16 @@ class MapWindow:
                     self.assets_download.pack(side="left", before=self.assets_readme)
                     pin.cache_clear()
                     if self.lan:
+                        self.lan.refresh_tiles()
                         self.lan.refresh_icons()
                     self.pin_images.clear()
                     self.dirty_layers = True
                     self.request_draw()
                 elif event == "maps":
+                    clear_tiles()
                     self.maps = payload
+                    if self.lan:
+                        self.lan.refresh_tiles()
                     self.marker_view = None
                     self.map_cache = None
                     if self.choice == "auto" and self.region not in self.maps and self.maps:
@@ -2146,46 +2287,16 @@ class MapWindow:
                         self.searching_since = None
                     elif getattr(self, "searching_since", None) is None:
                         self.searching_since = perf_counter()
-                    if self.searching_since and perf_counter() - self.searching_since > 15:
+                    now = perf_counter()
+                    if now < self.route_limit_until:
+                        continue
+                    if self.searching_since and now - self.searching_since > 15:
                         self.status.set(f"已手动选择「{REGIONS[self.choice]}」但一直找不到位置，"
                                         "如果你在别的区域，请切回「自动」")
                     else:
                         self.status.set(f"{REGIONS[self.region]}  ·  {score}{fps:.1f} 帧/秒")
             now = perf_counter()
-            if now - self.sweep_day_checked >= 2.0:
-                self.sweep_day_checked = now
-                if self.sweep.ensure_fresh_day():
-                    self.on_sweep_changed(force_list=True)
-            game_hwnd = self.overlay_snapshot[0]
-            game_fg = bool(game_hwnd and foreground() == game_hwnd)
-            located_now = bool(self.fix is not None and self.chip.text == "已定位")
-            auto_pressed, manual_pressed = self.autoswitch.step(
-                now, active=(self.sweep.enabled and self.sweep.auto_switch),
-                game_foreground=game_fg, located=located_now,
-                mounted=self.mount_state.mounted,
-            )
-            if auto_pressed:
-                self.autosprint.pause_for(0.25, now)
-            sprint_pressed = self.autosprint.step(
-                now, active=(self.sweep.enabled and self.sweep.auto_sprint),
-                game_foreground=game_fg, located=located_now,
-                mounted=self.mount_state.mounted, dash_ready=self.mount_state.dash_ready,
-            )
-            if sprint_pressed:
-                self.autoswitch.pause_for(0.25, now)
-            if located_now and (auto_pressed or manual_pressed):
-                if self.sweep.record(self.fix.region, self.fix.x, self.fix.y, mono=now,
-                                     scan_triggered=True, radius_m=self.current_sweep_radius()):
-                    self.on_sweep_changed()
-            if (self.sweep.enabled and (self.sweep.auto_switch or self.sweep.auto_sprint)
-                    and game_fg and now - self.elevated_warn_checked >= 5.0):
-                self.elevated_warn_checked = now
-                mismatch = is_elevated_mismatch(game_hwnd)
-                if mismatch != self.elevated_mismatch:
-                    self.elevated_mismatch = mismatch
-                    self.refresh_sweep_ui()
-            if self.current_tab == "sweep":
-                self.update_sweep_cd_label(now)
+            self.poll_sweep(now)
             self.poll_overlay(now)
             self.poll_lan(now)
             self.poll_update()
@@ -2205,6 +2316,42 @@ class MapWindow:
                 self.request_draw()
         finally:
             self.root.after(40, self.poll)
+
+    def poll_sweep(self, now):
+        if now - self.sweep_day_checked >= 2.0:
+            self.sweep_day_checked = now
+            if self.sweep.ensure_fresh_day():
+                self.on_sweep_changed(force_list=True)
+        game_hwnd = self.overlay_snapshot[0]
+        game_fg = bool(game_hwnd and foreground() == game_hwnd)
+        located_now = bool(self.fix is not None and self.chip.text == "已定位")
+        auto_pressed, manual_pressed = self.autoswitch.step(
+            now, active=(self.sweep.enabled and self.sweep.auto_switch),
+            game_foreground=game_fg, located=located_now,
+            mounted=self.mount_state.mounted,
+        )
+        if auto_pressed:
+            self.autosprint.pause_for(0.25, now)
+        sprint_pressed = self.autosprint.step(
+            now, active=(self.sweep.enabled and self.sweep.auto_sprint),
+            game_foreground=game_fg, located=located_now,
+            mounted=self.mount_state.mounted, dash_ready=self.mount_state.dash_ready,
+        )
+        if sprint_pressed:
+            self.autoswitch.pause_for(0.25, now)
+        if located_now and (auto_pressed or manual_pressed):
+            if self.sweep.record(self.fix.region, self.fix.x, self.fix.y, mono=now,
+                                 scan_triggered=True, radius_m=self.current_sweep_radius()):
+                self.on_sweep_changed()
+        if (self.sweep.enabled and (self.sweep.auto_switch or self.sweep.auto_sprint)
+                and game_fg and now - self.elevated_warn_checked >= 5.0):
+            self.elevated_warn_checked = now
+            mismatch = is_elevated_mismatch(game_hwnd)
+            if mismatch != self.elevated_mismatch:
+                self.elevated_mismatch = mismatch
+                self.refresh_sweep_ui()
+        if self.current_tab == "sweep":
+            self.update_sweep_cd_label(now)
 
     def request_draw(self):
         if getattr(self, "draw_deferred", False) and self.root.state() == "iconic":
@@ -2283,6 +2430,14 @@ class MapWindow:
             self.draw_drawings(screen)
         self.draw_trail(screen)
         self.draw_catches(screen)
+        if self.done_flash and self.done_flash[0] == self.region:
+            _, point = self.done_flash
+            x, y = screen(point.x, point.y)
+            c.coords(self.done_ring, x-18, y-18, x+18, y+18)
+            c.itemconfigure(self.done_ring, outline=C.ACCENT, state="normal")
+            c.tag_raise(self.done_ring)
+        else:
+            c.itemconfigure(self.done_ring, state="hidden")
         if self.fix and self.fix.region == self.region:
             x, y = screen(self.fix.x, self.fix.y)
             step = None if self.heading is None else round(self.heading/5) % 72
@@ -2396,10 +2551,17 @@ class MapWindow:
             self.canvas.delete(item)
         self.stroke_items = []
 
+    def show_route_limit(self):
+        self.route_limit_until = perf_counter() + 3
+        self.status.set(ROUTE_LIMIT_NOTICE)
+
     def finish_stroke(self):
-        stroke = new_stroke(self.stroke, self.pen_color, self.view_zoom())
-        self.stroke = None
+        points, self.stroke = self.stroke, None
         self.clear_stroke_preview()
+        if len(self.drawings()) >= MAX_STROKES:
+            self.show_route_limit()
+            return
+        stroke = new_stroke(points, self.pen_color, self.view_zoom())
         if stroke:
             self.drawings().append(stroke)
             self.drawing_undo.append(("add", self.region, stroke))

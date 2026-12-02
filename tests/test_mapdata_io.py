@@ -42,7 +42,12 @@ class MapImageIOTests(unittest.TestCase):
                 else:
                     self.tile.write_bytes(b"corrupt image")
                 worker = app.LiveWorker(5, "xysg")
+                def stop_waiting(_):
+                    worker.stop.set()
+                    return True
+                worker.stop.wait = stop_waiting
                 with (patch.object(app, "ROOT", self.root.parent),
+                      patch.object(app, "missing_assets", return_value={"tiles": {}, "poi": {"missing": []}}),
                       patch.object(app, "build_maps",
                                    side_effect=lambda **kw: mapdata.build_maps(self.root, **kw)),
                       self.assertLogs(level="ERROR")):

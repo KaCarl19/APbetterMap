@@ -220,6 +220,11 @@ class LanServer:
         with self.lock:
             self.state = snapshot
 
+    def refresh_tiles(self):
+        self.tile.cache_clear()
+        self.tile = lru_cache(maxsize=300)(encode_tile)
+        self.tile_revision = secrets.token_hex(6)
+
     def refresh_icons(self):
         pin_png.cache_clear()
         self.icon_revision = secrets.token_hex(6)

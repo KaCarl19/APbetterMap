@@ -36,7 +36,7 @@ class WorkerTests(unittest.TestCase):
         worker = app.LiveWorker(15, None)
         worker.stop = Mock()
         worker.stop.is_set.side_effect = [False, True]
-        capture = Mock()
+        capture = Mock(window_snapshot=(None, None, None))
         capture.grab.return_value = None, "未找到游戏"
         executor = Mock()
         with patch.object(app, "perf_counter", return_value=0):

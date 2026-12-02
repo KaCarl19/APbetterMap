@@ -11,6 +11,7 @@ import numpy as np
 
 from bsm import assets, update
 from bsm.qr import encode
+from r18_fixtures import POINT, image_bytes, poi_bytes
 
 
 def make_zip(entries):
@@ -49,11 +50,11 @@ RELEASE = {"tag_name": "v9.9.9", "html_url": "https://github.com/KaCarl19/APbett
 class BundleTests(unittest.TestCase):
     def test_extracts_only_whitelisted_missing_files(self):
         archive = make_zip({
-            "maps/tiles/xysg/0_0.png": b"tile",
+            "maps/tiles/xysg/0_0.png": image_bytes(),
             "maps/tiles/fls/-3_2.png.404": b"",
-            "maps/poi/tc-100000.js": b"poi",
-            "maps/poi/icons/chest.png": b"icon",
-            "maps/native/tex_minimap_200000.webp": b"webp",
+            "maps/poi/tc-100000.js": poi_bytes([POINT]),
+            "maps/poi/icons/chest.png": image_bytes((81, 61)),
+            "maps/native/tex_minimap_200000.webp": image_bytes((2048, 2048), "WEBP"),
             "素材来源与免责声明.txt": b"notice",
             "../evil.txt": b"x",
             "maps/../escape.py": b"x",
@@ -63,13 +64,13 @@ class BundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "maps"
             (root / "poi").mkdir(parents=True)
-            (root / "poi" / "tc-100000.js").write_bytes(b"existing")
+            (root / "poi" / "tc-100000.js").write_bytes(poi_bytes([POINT]))
             progress = []
             written = assets.download_bundle(lambda *a: progress.append(a), Event(), root=root,
                                              opener=fake_opener(RELEASE, archive))
             self.assertEqual(written, 4)
-            self.assertEqual((root / "poi" / "tc-100000.js").read_bytes(), b"existing")  # 已有文件不覆盖
-            self.assertEqual((root / "tiles" / "xysg" / "0_0.png").read_bytes(), b"tile")
+            self.assertEqual((root / "poi" / "tc-100000.js").read_bytes(), poi_bytes([POINT]))  # 已有文件不覆盖
+            self.assertEqual((root / "tiles" / "xysg" / "0_0.png").read_bytes(), image_bytes())
             self.assertTrue((root / "native" / "tex_minimap_200000.webp").is_file())
             self.assertFalse((Path(directory) / "evil.txt").exists())
             self.assertFalse((Path(directory) / "escape.py").exists())

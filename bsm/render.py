@@ -105,10 +105,13 @@ def pin(category, done=False):
     draw = ImageDraw.Draw(disk)
     draw.ellipse((1, 1, 40, 40), fill=color, outline="#F5F4EB", width=3)
     path = ICONS / f"{icon}.png"
-    if path.exists():
+    try:
         with Image.open(path) as source:
             glyph = source.convert("RGBA")
-        glyph = glyph.crop(glyph.getbbox())
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        glyph = None
+    if glyph is not None and (bounds := glyph.getbbox()):
+        glyph = glyph.crop(bounds)
         glyph.thumbnail((22, 22), Image.Resampling.LANCZOS)  # 保持比例，避免蛋形等图标被拉满整个圆
         gw, gh = glyph.size
         left, top = 21 - gw // 2, 21 - gh // 2

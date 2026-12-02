@@ -29,7 +29,7 @@ def _stamp():
 
 def overlay_defaults():
     return {"enabled": False, "x": .025, "y": .32, "w": 0, "h": 0,
-            "opacity": .85, "zoom": .5, "exclude_capture": False, "hotkey": "M"}
+            "opacity": .85, "zoom": .5, "exclude_capture": False, "hotkey": "M", "done_hotkey": "D"}
 
 
 def sweep_defaults():
@@ -59,7 +59,8 @@ def defaults():
 
 
 def _number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return ((type(value) is float and math.isfinite(value))
+            or (type(value) is int and value.bit_length() <= 1023))
 
 
 def _clean_done(raw):
@@ -81,6 +82,8 @@ def _clean_markers(raw):
             if (isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
                     and isinstance(entry.get("name"), str) and _number(entry.get("x")) and _number(entry.get("y"))):
                 kept.append({"id": entry["id"], "name": entry["name"][:60], "x": entry["x"], "y": entry["y"]})
+            else:
+                logging.warning("忽略区域 %s 的无效标记", region)
         result[region] = kept
     return result
 
@@ -180,6 +183,7 @@ def _clean_sweep(raw):
 
 DRAW_COLORS = ("#F2C46D", "#FF5A5F", "#38D9F5", "#7CFC8A", "#FFFFFF")
 MAX_STROKES, MAX_POINTS = 300, 3000
+ROUTE_LIMIT_NOTICE = f"本图路线已满 {MAX_STROKES} 条，请先删除一些"
 
 
 def _clean_drawings(raw):
@@ -190,16 +194,20 @@ def _clean_drawings(raw):
         if not isinstance(region, str) or not isinstance(strokes, list):
             continue
         kept = []
-        for stroke in strokes[:MAX_STROKES]:
-            if not isinstance(stroke, dict) or not isinstance(stroke.get("id"), str) or not stroke["id"]:
+        for stroke in strokes:
+            if (not isinstance(stroke, dict) or not isinstance(stroke.get("id"), str)
+                    or not stroke["id"] or not isinstance(stroke.get("points"), list)):
+                logging.warning("忽略区域 %s 的无效路线", region)
                 continue
             points = [[float(min(8192, max(0, x))), float(min(8192, max(0, y)))]
-                      for x, y in (pt for pt in stroke.get("points", [])[:MAX_POINTS]
+                      for x, y in (pt for pt in stroke["points"][:MAX_POINTS]
                                    if isinstance(pt, (list, tuple)) and len(pt) == 2
                                    and _number(pt[0]) and _number(pt[1]))]
             if len(points) >= 2:
                 color = stroke.get("color") if stroke.get("color") in DRAW_COLORS else DRAW_COLORS[0]
                 kept.append({"id": stroke["id"][:40], "color": color, "points": points})
+            else:
+                logging.warning("忽略区域 %s 的无效路线", region)
         result[region] = kept
     return result
 
@@ -241,6 +249,9 @@ def sanitize(raw):
             if type(value) is int and value > 0:
                 target[key] = min(600, max(160, value))
         target["hotkey"] = parse_hotkey(overlay.get("hotkey")) or target["hotkey"]
+        letter = parse_hotkey(overlay.get("done_hotkey")) or target["done_hotkey"]
+        target["done_hotkey"] = letter if letter != target["hotkey"] else (
+            "M" if target["hotkey"] == "D" else "D")
     data["drawings"] = _clean_drawings(raw.get("drawings"))
     zooms = raw.get("zooms")
     if isinstance(zooms, dict):
@@ -257,29 +268,45 @@ def _read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
+def _read_profile(path):
+    raw = _read_json(path)
+    if not isinstance(raw, dict):
+        raise ValueError("存档格式不正确")
+    return raw
+
+
 class UserStore:
     def __init__(self, path=ROOT / "data" / "user.json"):
         self.path = Path(path)
         self.backup = self.path.with_name(self.path.name + ".bak")
         self.notice = ""  # 启动时若发生过恢复，这里给界面一句中文提示
         self.data = defaults()
-        if not self.path.exists():
-            return
+        broken = None
         try:
-            self.data = sanitize(_read_json(self.path))
+            self.data = sanitize(_read_profile(self.path))
             return
+        except FileNotFoundError:
+            if not self.backup.is_file():
+                return
         except (OSError, ValueError) as error:
             logging.warning("用户数据读取失败：%s", error)
-        broken = self.path.with_name(f"{self.path.name}.broken-{_stamp()}")
+            broken = self.path.with_name(f"{self.path.name}.broken-{_stamp()}")
+            try:
+                os.replace(self.path, broken)
+            except OSError:
+                broken = self.path
+        detail = f"（坏文件：{broken.name}）" if broken else ""
         try:
-            os.replace(self.path, broken)
-        except OSError:
-            broken = self.path
-        try:
-            self.data = sanitize(_read_json(self.backup))
-            self.notice = f"存档损坏，已从备份恢复（坏文件保存为 {broken.name}）"
+            self.data = sanitize(_read_profile(self.backup))
         except (OSError, ValueError):
-            self.notice = f"存档损坏且没有可用备份，已重新开始（坏文件保存为 {broken.name}）"
+            self.notice = f"没有可用备份，已重新开始{detail}"
+        else:
+            self.notice = f"存档已从备份恢复{detail}"
+            try:
+                self._write_primary()
+            except (OSError, ValueError):
+                logging.exception("恢复的存档写入失败")
+                self.notice += "，写回失败"
         logging.warning(self.notice)
 
     def save(self):
@@ -287,10 +314,13 @@ class UserStore:
         # 先把上一份完好的存档留作备份，再原子替换。
         if self.path.exists():
             try:
-                _read_json(self.path)
+                _read_profile(self.path)
                 shutil.copy2(self.path, self.backup)
             except (OSError, ValueError):
                 pass
+        self._write_primary()
+
+    def _write_primary(self):
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
@@ -350,6 +380,7 @@ class UserStore:
         if self.path.exists():
             shutil.copy2(self.path, self.path.with_name(f"{self.path.name}.before-import-{_stamp()}"))
         new_done = new_markers = 0
+        self.import_routes_full = False
         for region, ids in incoming["done"].items():
             current = self.done(region)
             added = set(ids) - current
@@ -366,6 +397,13 @@ class UserStore:
         for region, strokes in incoming["drawings"].items():  # 画的线按 id 合并
             current = self.data["drawings"].setdefault(region, [])
             existing = {stroke["id"] for stroke in current}
-            current.extend(stroke for stroke in strokes if stroke["id"] not in existing)
+            for stroke in strokes:
+                if stroke["id"] in existing:
+                    continue
+                if len(current) >= MAX_STROKES:
+                    self.import_routes_full = True
+                    break
+                current.append(stroke)
+                existing.add(stroke["id"])
         self.save()
         return new_done, new_markers
