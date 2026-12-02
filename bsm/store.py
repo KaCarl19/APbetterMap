@@ -36,7 +36,6 @@ def sweep_defaults():
     return {
         "enabled": False,
         "visible": True,
-        "mode": "scan",
         "auto_switch": False,
         "switch_interval": 2.8,
         "switch_keys": ["1", "2", "3"],
@@ -90,8 +89,6 @@ def _clean_sweep(raw):
     for key in ("enabled", "visible", "auto_switch"):
         if isinstance(raw.get(key), bool):
             result[key] = raw[key]
-    if raw.get("mode") in ("scan", "continuous"):
-        result["mode"] = raw["mode"]
     interval = raw.get("switch_interval")
     if _number(interval):
         result["switch_interval"] = round(min(15.0, max(1.0, float(interval))), 1)

@@ -12,8 +12,6 @@ from .render import METERS_PER_PIXEL
 from .store import BEIJING
 
 SWEEP_RADIUS_METERS = 100.0
-MIN_STEP_METERS = 5.0
-TELEPORT_BREAK_METERS = 100.0
 SCAN_INTERVAL_SECONDS = 15.0
 MASK_SCALE = 4
 MASK_SIZE = SIZE // MASK_SCALE
@@ -58,11 +56,10 @@ def _mask_point(x, y):
 class SweepTracker:
     """记录当日扫图覆盖与抓捕记录，并维护 100 米覆盖掩膜。"""
 
-    def __init__(self, enabled=False, visible=True, mode="scan", auto_switch=False,
+    def __init__(self, enabled=False, visible=True, auto_switch=False,
                  switch_interval=2.8, switch_keys=None, day=None, strokes=None, catches=None):
         self.enabled = bool(enabled)
         self.visible = bool(visible)
-        self.mode = mode if mode in ("scan", "continuous") else "scan"
         self.auto_switch = bool(auto_switch)
         self.switch_interval = round(min(15.0, max(1.0, float(switch_interval))), 1)
         keys = [k for k in (switch_keys or ("1", "2", "3")) if k in ("1", "2", "3", "4")]
@@ -83,7 +80,6 @@ class SweepTracker:
         self.masks = {}
         self.version = 0
         self._last_region = None
-        self._continuous = False
         self._last_scan_mono = None
 
     @classmethod
@@ -93,19 +89,18 @@ class SweepTracker:
             return cls(day=today)
         enabled = bool(raw.get("enabled", False))
         visible = bool(raw.get("visible", True))
-        mode = raw.get("mode", "scan")
         auto_switch = bool(raw.get("auto_switch", False))
         switch_interval = raw.get("switch_interval", 2.8)
         switch_keys = raw.get("switch_keys", ["1", "2", "3"])
         day = raw.get("day") if isinstance(raw.get("day"), str) else ""
         if day != today:
             return cls(
-                enabled=enabled, visible=visible, mode=mode,
+                enabled=enabled, visible=visible,
                 auto_switch=auto_switch, switch_interval=switch_interval,
                 switch_keys=switch_keys, day=today, strokes={}, catches=[],
             )
         return cls(
-            enabled=enabled, visible=visible, mode=mode,
+            enabled=enabled, visible=visible,
             auto_switch=auto_switch, switch_interval=switch_interval,
             switch_keys=switch_keys, day=today,
             strokes=raw.get("strokes"), catches=raw.get("catches"),
@@ -115,7 +110,6 @@ class SweepTracker:
         return {
             "enabled": self.enabled,
             "visible": self.visible,
-            "mode": self.mode,
             "auto_switch": self.auto_switch,
             "switch_interval": self.switch_interval,
             "switch_keys": list(self.switch_keys),
@@ -135,7 +129,6 @@ class SweepTracker:
         self.strokes.clear()
         self.masks.clear()
         self.catches.clear()
-        self._continuous = False
         self._last_scan_mono = None
         self.version += 1
         return True
@@ -147,7 +140,6 @@ class SweepTracker:
         self.enabled = value
         if value:
             self.visible = True
-        self._continuous = False
         self._last_scan_mono = None
         self.version += 1
         return True
@@ -157,15 +149,6 @@ class SweepTracker:
         if value == self.visible:
             return False
         self.visible = value
-        self.version += 1
-        return True
-
-    def set_mode(self, mode):
-        if mode not in ("scan", "continuous") or mode == self.mode:
-            return False
-        self.mode = mode
-        self._continuous = False
-        self._last_scan_mono = None
         self.version += 1
         return True
 
@@ -194,7 +177,8 @@ class SweepTracker:
         return True
 
     def break_stroke(self):
-        self._continuous = False
+        # 保留接口兼容调用方；按 15 秒冷却扫描时短暂丢定位不重置冷却计时
+        pass
 
     def scan_remaining(self, mono=None):
         if self._last_scan_mono is None:
@@ -255,7 +239,6 @@ class SweepTracker:
             if math.hypot(px - prev[0], py - prev[1]) * METERS_PER_PIXEL[region] < 2.0:
                 self._last_scan_mono = t
                 self._last_region = region
-                self._continuous = False
                 return did_reset
 
         mask = self._ensure_mask(region)
@@ -263,65 +246,21 @@ class SweepTracker:
         cv2.circle(mask, _mask_point(px, py), self._mask_radius(region), 255, -1)
         self._last_scan_mono = t
         self._last_region = region
-        self._continuous = False
         self.version += 1
         return True
 
     def record(self, region, x, y, now=None, mono=None, scan_triggered=False):
         t = perf_counter() if mono is None else mono
-        if self.mode == "scan":
-            did_reset = self.ensure_fresh_day(now)
-            if not self.enabled or region not in METERS_PER_PIXEL:
-                return did_reset
-            due = (scan_triggered
-                   or self._last_scan_mono is None
-                   or self._last_region != region
-                   or (t - self._last_scan_mono >= SCAN_INTERVAL_SECONDS))
-            if due:
-                return self.stamp_scan(region, x, y, now=now, mono=t) or did_reset
-            return did_reset
-
         did_reset = self.ensure_fresh_day(now)
         if not self.enabled or region not in METERS_PER_PIXEL:
             return did_reset
-        if scan_triggered:
-            self._last_scan_mono = t
-        px = round(min(float(SIZE), max(0.0, float(x))), 1)
-        py = round(min(float(SIZE), max(0.0, float(y))), 1)
-        pt = [px, py]
-        reg_strokes = self.strokes.setdefault(region, [])
-        total = sum(len(stroke) for stroke in reg_strokes)
-        if total >= MAX_POINTS_PER_REGION:
-            return did_reset
-
-        r = self._mask_radius(region)
-        if (not self._continuous or self._last_region != region
-                or not reg_strokes or not reg_strokes[-1]):
-            mask = self._ensure_mask(region)
-            reg_strokes.append([pt])
-            cv2.circle(mask, _mask_point(px, py), r, 255, -1)
-            self._last_scan_mono = t
-        else:
-            prev = reg_strokes[-1][-1]
-            dist_m = math.hypot(px - prev[0], py - prev[1]) * METERS_PER_PIXEL[region]
-            if dist_m < MIN_STEP_METERS:
-                return did_reset
-            mask = self._ensure_mask(region)
-            if dist_m > TELEPORT_BREAK_METERS:
-                reg_strokes.append([pt])
-                cv2.circle(mask, _mask_point(px, py), r, 255, -1)
-                self._last_scan_mono = t
-            else:
-                reg_strokes[-1].append(pt)
-                p1 = _mask_point(*prev)
-                p2 = _mask_point(px, py)
-                cv2.line(mask, p1, p2, 255, max(1, 2 * r))
-                cv2.circle(mask, p2, r, 255, -1)
-
-        self._last_region = region
-        self._continuous = True
-        self.version += 1
-        return True
+        due = (scan_triggered
+               or self._last_scan_mono is None
+               or self._last_region != region
+               or (t - self._last_scan_mono >= SCAN_INTERVAL_SECONDS))
+        if due:
+            return self.stamp_scan(region, x, y, now=now, mono=t) or did_reset
+        return did_reset
 
     def clear(self, region=None):
         if region is None:
@@ -330,7 +269,6 @@ class SweepTracker:
             self.masks.clear()
         else:
             had_data = bool(self.strokes.pop(region, None)) or (self.masks.pop(region, None) is not None)
-        self._continuous = False
         self._last_scan_mono = None
         if had_data:
             self.version += 1

@@ -299,8 +299,7 @@ class MapWindow:
 
         sweep_mode_row = ttk.Frame(self.sweep_tab)
         sweep_mode_row.pack(fill="x", pady=(0, 5))
-        self.sweep_mode_btn = Pill(sweep_mode_row, self.toggle_sweep_mode, "● 按扫描(15s)", compact=True)
-        self.sweep_mode_btn.pack(side="left")
+        ttk.Label(sweep_mode_row, text="15秒扫描 · 按1/2/3触发", style="Muted.TLabel").pack(side="left")
         self.sweep_cd_text = tk.StringVar(value="就绪")
         ttk.Label(sweep_mode_row, textvariable=self.sweep_cd_text, style="Muted.TLabel").pack(side="right")
 
@@ -339,7 +338,7 @@ class MapWindow:
         self.sweep_summary = tk.StringVar()
         tk.Label(sweep_card, textvariable=self.sweep_summary, bg=C.FIELD, fg=C.TEXT, anchor="w",
                  justify="left", font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=8, pady=(6, 2))
-        tk.Label(sweep_card, text="半径 100 米 · 瞬移自动断线 · 每日 04:00 刷新",
+        tk.Label(sweep_card, text="半径 100 米 · 按1/2/3或每15秒标记 · 每日 04:00 刷新",
                  bg=C.FIELD, fg=C.MUTED, anchor="w", justify="left",
                  font=("Microsoft YaHei UI", 8)).pack(fill="x", padx=8, pady=(0, 6))
 
@@ -927,8 +926,6 @@ class MapWindow:
         self.sweep_toggle_btn.kind = "normal" if self.sweep.enabled else "primary"
         self.sweep_toggle_btn.update_label("暂停扫图" if self.sweep.enabled else "开启扫图", self.sweep.enabled)
         self.sweep_vis_btn.update_label("● 覆盖显示" if self.sweep.visible else "○ 覆盖隐藏", self.sweep.visible)
-        scan_mode = self.sweep.mode == "scan"
-        self.sweep_mode_btn.update_label("● 按扫描(15s)" if scan_mode else "○ 连续轨迹", scan_mode)
         self.auto_switch_btn.update_label(
             "● 自动123" if self.sweep.auto_switch else "○ 自动123", self.sweep.auto_switch
         )
@@ -972,8 +969,6 @@ class MapWindow:
             return
         if not self.sweep.enabled:
             text = "未开启"
-        elif self.sweep.mode == "continuous":
-            text = "连续记录中"
         else:
             rem = self.sweep.scan_remaining(now)
             text = "就绪" if rem is None or rem <= 0.05 else f"扫描冷却 {rem:.1f}s"
@@ -1016,11 +1011,6 @@ class MapWindow:
 
     def toggle_sweep_visibility(self):
         self.sweep.set_visible(not self.sweep.visible)
-        self.on_sweep_changed(force_list=False)
-
-    def toggle_sweep_mode(self):
-        next_mode = "continuous" if self.sweep.mode == "scan" else "scan"
-        self.sweep.set_mode(next_mode)
         self.on_sweep_changed(force_list=False)
 
     def toggle_auto_switch(self):
@@ -1547,7 +1537,6 @@ class MapWindow:
                 self.lan.publish_sweep(region, {
                     "enabled": self.sweep.enabled,
                     "visible": self.sweep.visible,
-                    "mode": self.sweep.mode,
                     "auto_switch": self.sweep.auto_switch,
                     "switch_interval": self.sweep.switch_interval,
                     "radius_m": SWEEP_RADIUS_METERS,
@@ -1601,8 +1590,6 @@ class MapWindow:
                 self.toggle_sweep_visibility()
             elif action == "clear":
                 self.clear_sweep_region(region)
-            elif action == "mode":
-                self.toggle_sweep_mode()
             elif action == "auto_switch":
                 self.toggle_auto_switch()
 

@@ -34,8 +34,8 @@ class SweepDayTests(unittest.TestCase):
     def test_ensure_fresh_day_and_from_data_clear_previous_day(self):
         day1 = datetime(2026, 12, 2, 3, 50, 0, tzinfo=BEIJING)
         day2 = datetime(2026, 12, 2, 4, 5, 0, tzinfo=BEIJING)
-        tracker = SweepTracker(enabled=True, visible=False, mode="continuous", day=sweep_day_key(day1))
-        self.assertTrue(tracker.record("xysg", 1000, 1000, now=day1))
+        tracker = SweepTracker(enabled=True, visible=False, day=sweep_day_key(day1))
+        self.assertTrue(tracker.record("xysg", 1000, 1000, now=day1, mono=10.0))
         tracker.add_catch("xysg", 1000, 1000, name="异色小夜蝠", prefix="异色", shiny=True, now=day1)
         self.assertTrue(tracker.is_covered("xysg", 1000, 1000))
         self.assertEqual(len(tracker.catches), 1)
@@ -50,7 +50,7 @@ class SweepDayTests(unittest.TestCase):
         self.assertFalse(tracker.visible)
 
         reloaded = SweepTracker.from_data({
-            "enabled": True, "visible": True, "mode": "scan", "auto_switch": True,
+            "enabled": True, "visible": True, "auto_switch": True,
             "switch_interval": 3.5, "day": "2026-12-01",
             "strokes": {"xysg": [[[1000, 1000]]]},
             "catches": [{"id": "c1", "time": "03:50:00", "region": "xysg", "x": 1000, "y": 1000,
@@ -69,36 +69,9 @@ class SweepRecordingTests(unittest.TestCase):
         for region in ("xysg", "fls", "xll"):
             self.assertAlmostEqual(radius_px(region), SWEEP_RADIUS_METERS / METERS_PER_PIXEL[region])
 
-    def test_recording_min_step_capsule_and_teleport_break(self):
-        now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
-        tracker = SweepTracker(enabled=True, mode="continuous", day=sweep_day_key(now))
-        px_per_m = 1.0 / METERS_PER_PIXEL["xysg"]
-
-        self.assertTrue(tracker.record("xysg", 1000, 1000, now=now))
-        # Moving < 5 meters is ignored.
-        self.assertFalse(tracker.record("xysg", 1000 + 2 * px_per_m, 1000, now=now))
-        self.assertEqual(len(tracker.strokes["xysg"][0]), 1)
-
-        # Normal walk of 60 meters connects a continuous capsule covering midpoint.
-        self.assertTrue(tracker.record("xysg", 1000 + 60 * px_per_m, 1000, now=now))
-        self.assertEqual(len(tracker.strokes["xysg"]), 1)
-        self.assertEqual(len(tracker.strokes["xysg"][0]), 2)
-        self.assertTrue(tracker.is_covered("xysg", 1000 + 30 * px_per_m, 1000 + 50 * px_per_m))
-
-        # Teleport jump > 100 meters breaks the stroke without covering the gap.
-        self.assertTrue(tracker.record("xysg", 1000 + 500 * px_per_m, 1000, now=now))
-        self.assertEqual(len(tracker.strokes["xysg"]), 2)
-        self.assertFalse(tracker.is_covered("xysg", 1000 + 280 * px_per_m, 1000))
-        self.assertTrue(tracker.is_covered("xysg", 1000 + 500 * px_per_m, 1000))
-
-        # break_stroke() forces a new stroke even for a short hop after fix loss.
-        tracker.break_stroke()
-        self.assertTrue(tracker.record("xysg", 1000 + 550 * px_per_m, 1000, now=now))
-        self.assertEqual(len(tracker.strokes["xysg"]), 3)
-
     def test_scan_mode_cooldown_and_manual_trigger(self):
         now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
-        tracker = SweepTracker(enabled=True, mode="scan", day=sweep_day_key(now))
+        tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
         px_per_m = 1.0 / METERS_PER_PIXEL["xysg"]
 
         # First fix stamps a circle immediately.
@@ -110,16 +83,29 @@ class SweepRecordingTests(unittest.TestCase):
         self.assertFalse(tracker.record("xysg", mid_x, 1000, now=now, mono=15.0))
         self.assertFalse(tracker.is_covered("xysg", mid_x, 1000))
 
+        # Brief fix loss does not reset 15s scan cooldown.
+        tracker.break_stroke()
+        self.assertFalse(tracker.record("xysg", mid_x, 1000, now=now, mono=15.5))
+
         # Triggering 1/2/3 stamps immediately and resets cooldown.
         far_x = 1000 + 500 * px_per_m
         self.assertTrue(tracker.record("xysg", far_x, 1000, now=now, mono=16.0, scan_triggered=True))
         self.assertTrue(tracker.is_covered("xysg", far_x, 1000))
         self.assertFalse(tracker.is_covered("xysg", mid_x, 1000))
 
+        # Triggering again within 2m resets cooldown without adding a duplicate point.
+        self.assertFalse(tracker.record("xysg", far_x + px_per_m, 1000, now=now, mono=18.0, scan_triggered=True))
+        self.assertEqual(len(tracker.strokes["xysg"]), 2)
+        self.assertAlmostEqual(tracker.scan_remaining(20.0), SCAN_INTERVAL_SECONDS - 2.0)
+
+        # Switching region stamps immediately without waiting for remaining cooldown.
+        self.assertTrue(tracker.record("fls", 1200, 1200, now=now, mono=20.0))
+        self.assertTrue(tracker.is_covered("fls", 1200, 1200))
+
         # Waiting >= 15s stamps automatically on next fix.
         after_x = 1000 + 750 * px_per_m
-        self.assertTrue(tracker.record("xysg", after_x, 1000, now=now, mono=31.0))
-        self.assertTrue(tracker.is_covered("xysg", after_x, 1000))
+        self.assertTrue(tracker.record("fls", after_x, 1200, now=now, mono=36.0))
+        self.assertTrue(tracker.is_covered("fls", after_x, 1200))
 
     def test_catches_add_upgrade_undo_and_summary(self):
         now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
@@ -303,8 +289,6 @@ class SweepUITests(unittest.TestCase):
 
                 window.toggle_sweep_visibility()
                 self.assertFalse(window.sweep.visible)
-                window.toggle_sweep_mode()
-                self.assertEqual(window.sweep.mode, "continuous")
                 window.toggle_auto_switch()
                 self.assertTrue(window.sweep.auto_switch)
                 window.adjust_switch_interval(0.5)
