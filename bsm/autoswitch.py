@@ -1,4 +1,4 @@
-"""扫图自动按 1/2/3 切换角色与手动切人边沿检测（仅游戏前台且已定位时触发）。"""
+"""扫图自动按 1/2/3 切换角色、骑乘自动冲刺与手动切人边沿检测（仅游戏前台且已定位时触发）。"""
 import ctypes as c
 from ctypes import wintypes as w
 import sys
@@ -7,7 +7,7 @@ from time import perf_counter, sleep
 
 from . import capture
 
-KEY_SCANCODES = {"1": 0x02, "2": 0x03, "3": 0x04, "4": 0x05}
+KEY_SCANCODES = {"1": 0x02, "2": 0x03, "3": 0x04, "4": 0x05, "shift": 0x2A}
 KEY_VK = {"1": 0x31, "2": 0x32, "3": 0x33, "4": 0x34}
 
 INPUT_KEYBOARD = 1
@@ -154,7 +154,7 @@ class AutoSwitcher:
     """定时按 1/2/3 循环切换角色，同时监听玩家手动按 1/2/3 以同步扫描触发。"""
 
     def __init__(self, keys=None, interval=2.8, sender=None, key_reader=None):
-        cleaned = [k for k in (keys or ("1", "2", "3")) if k in KEY_SCANCODES]
+        cleaned = [k for k in (keys or ("1", "2", "3")) if k in KEY_VK]
         self.keys = cleaned or ["1", "2", "3"]
         self.interval = round(min(15.0, max(1.0, float(interval))), 1)
         self.sender = sender or (lambda k: send_key_scancode(k, async_up=True, on_error=self._mark_error))
@@ -171,7 +171,7 @@ class AutoSwitcher:
 
     def configure(self, keys=None, interval=None):
         if keys is not None:
-            cleaned = [k for k in keys if k in KEY_SCANCODES]
+            cleaned = [k for k in keys if k in KEY_VK]
             if cleaned:
                 self.keys = cleaned
         if interval is not None:
@@ -196,11 +196,11 @@ class AutoSwitcher:
             self.next_press = t + self.interval
         return pressed
 
-    def step(self, now, *, active, game_foreground, located):
+    def step(self, now, *, active, game_foreground, located, mounted=True):
         """返回 (auto_pressed, manual_pressed)。"""
         manual_pressed = self.poll_manual_keys(game_foreground, now)
-        if not active or not game_foreground or not located or now < self.paused_until or self.modifiers_down():
-            if not active or not game_foreground or not located:
+        if not active or not game_foreground or not located or not mounted or now < self.paused_until or self.modifiers_down():
+            if not active or not game_foreground or not located or not mounted:
                 self.next_press = 0.0
             return False, manual_pressed
         if self.next_press == 0.0:
@@ -216,3 +216,43 @@ class AutoSwitcher:
                 self.send_failed = True
             return bool(ok), manual_pressed
         return False, manual_pressed
+
+
+class AutoSprint:
+    """骑乘期间检测到坐骑冲刺冷却结束（Shift 就绪）时自动点按 Shift。"""
+
+    def __init__(self, min_interval=1.2, sender=None, key_reader=None):
+        self.min_interval = max(0.5, float(min_interval))
+        self.sender = sender or (lambda: send_key_scancode("shift", async_up=True, on_error=self._mark_error))
+        self.key_reader = key_reader or _key_down
+        self.next_allowed = 0.0
+        self.paused_until = 0.0
+        self.send_failed = False
+
+    def _mark_error(self):
+        self.send_failed = True
+
+    def pause_for(self, seconds, now=None):
+        t = perf_counter() if now is None else now
+        self.paused_until = max(self.paused_until, t + seconds)
+
+    def modifiers_down(self):
+        return any(self.key_reader(vk) for vk in (0x10, 0x11, 0x12))
+
+    def step(self, now, *, active, game_foreground, located, mounted, dash_ready):
+        if (
+            not active
+            or not game_foreground
+            or not located
+            or not mounted
+            or not dash_ready
+            or now < self.paused_until
+            or now < self.next_allowed
+            or self.modifiers_down()
+        ):
+            return False
+        self.next_allowed = now + self.min_interval
+        ok = self.sender()
+        if not ok:
+            self.send_failed = True
+        return bool(ok)

@@ -16,6 +16,7 @@ from bsm.capture import Capture, configure_process
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
 from bsm.kibo_catch import analyze_catch_frame
+from bsm.mount import MountMonitor, MountState, detect_mount_state
 from bsm.poi import FILES, POIIndex
 from bsm.locator import Matcher, SCALES, Tracker
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
@@ -188,6 +189,9 @@ class LiveWorker:
         previous_window = (None, None, None)
         next_catch_check = 0.0
         catch_screen_active = False
+        mount_monitor = MountMonitor()
+        next_mount_check = 0.0
+        last_mount_state = MountState()
         while not self.stop.is_set():
             start = perf_counter()
             if self.assets_finished():
@@ -271,6 +275,19 @@ class LiveWorker:
             elif catch_screen_active:
                 catch_screen_active = False
                 self.events.put(("catch_clear", None))
+            if self.sweep_active.is_set() and located:
+                if start >= next_mount_check:
+                    next_mount_check = start + 0.25
+                    full_frame = capture.grab_client()
+                    if full_frame is not None:
+                        mstate = mount_monitor.update(detect_mount_state(full_frame))
+                        if mstate != last_mount_state:
+                            last_mount_state = mstate
+                            self.events.put(("mount_state", mstate))
+            elif last_mount_state != MountState():
+                mount_monitor.reset()
+                last_mount_state = MountState()
+                self.events.put(("mount_state", last_mount_state))
             period = 1 if capture_state == "未找到游戏" else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
 

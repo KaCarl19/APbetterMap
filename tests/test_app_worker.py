@@ -6,6 +6,7 @@ import numpy as np
 import app
 from bsm.kibo_catch import CatchFrame
 from bsm.locator import Fix
+from bsm.mount import MountState
 
 
 class WorkerTests(unittest.TestCase):
@@ -78,12 +79,43 @@ class WorkerTests(unittest.TestCase):
               patch.object(app, "perf_counter", side_effect=[1.0, 1.01, 1.02, 1.8, 1.81, 1.82])):
             worker.track(capture, Mock(), Mock())
 
-        capture.grab_client.assert_called_once_with()
+        self.assertEqual(capture.grab_client.call_count, 2)
         analyze_mock.assert_called_once_with(full_frame)
         events = [evt for evt, _ in worker.drain()]
         self.assertIn("catch_frame", events)
         self.assertIn("catch_clear", events)
         self.assertLess(events.index("catch_frame"), events.index("catch_clear"))
+
+    def test_mount_state_emits_when_located_and_resets_when_lost(self):
+        worker = app.LiveWorker(15, "xysg")
+        worker.sweep_active.set()
+        worker.stop = Mock()
+        worker.stop.is_set.side_effect = [False, False, True]
+
+        capture = Mock()
+        roi_frame = np.full((64, 64, 3), 120, dtype=np.uint8)
+        full_frame = np.full((720, 1280, 3), 80, dtype=np.uint8)
+        capture.grab.side_effect = [(roi_frame, None), (roi_frame, None)]
+        capture.grab_client.return_value = full_frame
+        capture.window_snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
+
+        tracker = Mock()
+        tracker.visible = True
+        tracker.region = "xysg"
+        tracker.step.side_effect = [
+            (Fix("xysg", 100.0, 200.0, 0.9, 1.0), "已定位", "track"),
+            (None, "搜索中", None),
+        ]
+
+        with (patch.object(app, "Tracker", return_value=tracker),
+              patch.object(app, "detect_mount_state", return_value=MountState(True, True)),
+              patch.object(app, "analyze_catch_frame", return_value=CatchFrame(False)),
+              patch.object(app, "estimate_heading", return_value=0.0),
+              patch.object(app, "perf_counter", side_effect=[1.0, 1.01, 1.02, 1.4, 1.41, 1.42])):
+            worker.track(capture, Mock(), Mock())
+
+        mount_events = [payload for evt, payload in worker.drain() if evt == "mount_state"]
+        self.assertEqual(mount_events, [MountState(True, True), MountState(False, False)])
 
 
 if __name__ == "__main__":

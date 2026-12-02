@@ -12,13 +12,14 @@ import webbrowser
 
 from PIL import ImageTk
 
-from .autoswitch import AutoSwitcher, is_elevated_mismatch
+from .autoswitch import AutoSprint, AutoSwitcher, is_elevated_mismatch
 from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
                       suppress_startup_activation)
 from .config import save
 from .hotkey import parse_hotkey
 from .kibo_catch import CatchMonitor
 from .mapdata import REGIONS, SIZE
+from .mount import MountState
 from .overlay import OverlayWindow, WARNING
 from .poi import Point, direction, enabled
 from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_point,
@@ -116,6 +117,8 @@ class MapWindow:
         self.last_sweep_list = 0
         self.sweep_list_view = None
         self.autoswitch = AutoSwitcher(self.sweep.switch_keys, self.sweep.switch_interval)
+        self.autosprint = AutoSprint()
+        self.mount_state = MountState()
         self.catch_monitor = CatchMonitor()
         self.last_located_fix = None
         self.catch_items = []
@@ -351,7 +354,13 @@ class MapWindow:
             side="left", padx=2)
         Pill(sweep_switch_row, lambda: self.adjust_switch_interval(0.5), "+", compact=True).pack(
             side="left", padx=(2, 0))
-        self.sweep_switch_hint = tk.StringVar(value="仅游戏前台且已定位按1/2/3 · Ctrl+Alt+S 急停")
+        sweep_sprint_row = ttk.Frame(self.sweep_tab)
+        sweep_sprint_row.pack(fill="x", pady=(2, 2))
+        self.auto_sprint_btn = Pill(sweep_sprint_row, self.toggle_auto_sprint, "○ 自动冲刺", compact=True)
+        self.auto_sprint_btn.pack(side="left")
+        self.mount_state_text = tk.StringVar(value="未开启")
+        ttk.Label(sweep_sprint_row, textvariable=self.mount_state_text, style="Muted.TLabel").pack(side="right")
+        self.sweep_switch_hint = tk.StringVar(value="仅骑乘且游戏前台已定位触发 · Ctrl+Alt+S 急停")
         ttk.Label(self.sweep_tab, textvariable=self.sweep_switch_hint, style="Muted.TLabel",
                   font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 5))
 
@@ -994,11 +1003,15 @@ class MapWindow:
             "● 自动123" if self.sweep.auto_switch else "○ 自动123", self.sweep.auto_switch
         )
         self.switch_interval_text.set(f"{self.sweep.switch_interval:.1f}s")
+        self.auto_sprint_btn.update_label(
+            "● 自动冲刺" if self.sweep.auto_sprint else "○ 自动冲刺", self.sweep.auto_sprint
+        )
         self.update_sweep_cd_label()
-        if self.elevated_mismatch or self.autoswitch.send_failed:
-            self.sweep_switch_hint.set("⚠ 游戏以管理员运行，请用管理员权限启动本软件以开启自动123")
+        self.update_mount_label()
+        if self.elevated_mismatch or self.autoswitch.send_failed or self.autosprint.send_failed:
+            self.sweep_switch_hint.set("⚠ 游戏以管理员运行，请用管理员权限启动本软件以开启自动按键")
         else:
-            self.sweep_switch_hint.set("仅游戏前台且已定位按1/2/3 · Ctrl+Alt+S 急停")
+            self.sweep_switch_hint.set("仅骑乘且游戏前台已定位触发 · Ctrl+Alt+S 急停")
 
         cs = self.sweep.catch_summary()
         self.catch_summary_var.set(
@@ -1023,10 +1036,26 @@ class MapWindow:
                 parts.append(f"特殊 {cs['total']}{shiny_note}")
             if self.sweep.enabled and self.sweep.auto_switch:
                 parts.append("自动123")
+            if self.sweep.enabled and self.sweep.auto_sprint:
+                parts.append("自动冲刺")
             self.sweep_status.set(" · ".join(parts))
         else:
             self.sweep_status.set("")
         self.refresh_sweep_list(force=force_list)
+
+    def update_mount_label(self):
+        if not hasattr(self, "mount_state_text"):
+            return
+        if not self.sweep.enabled:
+            text = "未开启"
+        elif self.mount_state.mounted and self.mount_state.dash_ready:
+            text = "骑乘·冲刺就绪"
+        elif self.mount_state.mounted:
+            text = "骑乘·冷却中"
+        else:
+            text = "未骑乘"
+        if text != self.mount_state_text.get():
+            self.mount_state_text.set(text)
 
     def update_sweep_cd_label(self, now=None):
         if not hasattr(self, "sweep_cd_text"):
@@ -1080,6 +1109,12 @@ class MapWindow:
     def toggle_auto_switch(self):
         self.sweep.set_auto_switch(not self.sweep.auto_switch)
         self.autoswitch.send_failed = False
+        self.elevated_mismatch = False
+        self.on_sweep_changed(force_list=False)
+
+    def toggle_auto_sprint(self):
+        self.sweep.set_auto_sprint(not self.sweep.auto_sprint)
+        self.autosprint.send_failed = False
         self.elevated_mismatch = False
         self.on_sweep_changed(force_list=False)
 
@@ -1455,8 +1490,14 @@ class MapWindow:
             if event == "conflict":
                 self.overlay_key_notice.set("快捷键被其他软件占用")
             elif event == "sweep_switch":
-                self.toggle_auto_switch()
-                self.status.set("已开启自动按 1/2/3 切人" if self.sweep.auto_switch else "已暂停自动按 1/2/3 切人")
+                if self.sweep.auto_switch or self.sweep.auto_sprint:
+                    self.sweep.set_auto_switch(False)
+                    self.sweep.set_auto_sprint(False)
+                    self.on_sweep_changed(force_list=False)
+                    self.status.set("已暂停自动切人与自动冲刺")
+                else:
+                    self.toggle_auto_switch()
+                    self.status.set("已开启自动按 1/2/3 切人")
             elif event == "sweep_switch_conflict":
                 pass
             elif self.overlay.editing:
@@ -1624,6 +1665,7 @@ class MapWindow:
                     "visible": self.sweep.visible,
                     "auto_switch": self.sweep.auto_switch,
                     "switch_interval": self.sweep.switch_interval,
+                    "auto_sprint": self.sweep.auto_sprint,
                     "radius_m": SWEEP_RADIUS_METERS,
                     "day": self.sweep.day,
                     "strokes": self.sweep.strokes.get(region, []),
@@ -1677,6 +1719,8 @@ class MapWindow:
                 self.clear_sweep_region(region)
             elif action == "auto_switch":
                 self.toggle_auto_switch()
+            elif action == "auto_sprint":
+                self.toggle_auto_sprint()
 
     def place_assets_card(self):
         width = self.canvas.winfo_width()
@@ -1811,6 +1855,9 @@ class MapWindow:
                                 self.on_sweep_changed()
                 elif event == "catch_clear":
                     self.catch_monitor.reset()
+                elif event == "mount_state":
+                    self.mount_state = payload
+                    self.update_mount_label()
                 elif event == "loading":
                     self.show_loading(payload)
                 elif event == "frame":
@@ -1871,11 +1918,22 @@ class MapWindow:
             auto_pressed, manual_pressed = self.autoswitch.step(
                 now, active=(self.sweep.enabled and self.sweep.auto_switch),
                 game_foreground=game_fg, located=located_now,
+                mounted=self.mount_state.mounted,
             )
+            if auto_pressed:
+                self.autosprint.pause_for(0.25, now)
+            sprint_pressed = self.autosprint.step(
+                now, active=(self.sweep.enabled and self.sweep.auto_sprint),
+                game_foreground=game_fg, located=located_now,
+                mounted=self.mount_state.mounted, dash_ready=self.mount_state.dash_ready,
+            )
+            if sprint_pressed:
+                self.autoswitch.pause_for(0.25, now)
             if located_now and (auto_pressed or manual_pressed):
                 if self.sweep.record(self.fix.region, self.fix.x, self.fix.y, mono=now, scan_triggered=True):
                     self.on_sweep_changed()
-            if self.sweep.enabled and self.sweep.auto_switch and game_fg and now - self.elevated_warn_checked >= 5.0:
+            if (self.sweep.enabled and (self.sweep.auto_switch or self.sweep.auto_sprint)
+                    and game_fg and now - self.elevated_warn_checked >= 5.0):
                 self.elevated_warn_checked = now
                 mismatch = is_elevated_mismatch(game_hwnd)
                 if mismatch != self.elevated_mismatch:

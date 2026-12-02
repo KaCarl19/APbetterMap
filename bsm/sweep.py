@@ -57,13 +57,15 @@ class SweepTracker:
     """记录当日扫图覆盖与抓捕记录，并维护 100 米覆盖掩膜。"""
 
     def __init__(self, enabled=False, visible=True, auto_switch=False,
-                 switch_interval=2.8, switch_keys=None, day=None, strokes=None, catches=None):
+                 switch_interval=2.8, switch_keys=None, auto_sprint=False,
+                 day=None, strokes=None, catches=None):
         self.enabled = bool(enabled)
         self.visible = bool(visible)
         self.auto_switch = bool(auto_switch)
         self.switch_interval = round(min(15.0, max(1.0, float(switch_interval))), 1)
         keys = [k for k in (switch_keys or ("1", "2", "3")) if k in ("1", "2", "3", "4")]
         self.switch_keys = list(dict.fromkeys(keys)) or ["1", "2", "3"]
+        self.auto_sprint = bool(auto_sprint)
         self.day = day or sweep_day_key()
         self.strokes = {}
         if isinstance(strokes, dict):
@@ -92,18 +94,20 @@ class SweepTracker:
         auto_switch = bool(raw.get("auto_switch", False))
         switch_interval = raw.get("switch_interval", 2.8)
         switch_keys = raw.get("switch_keys", ["1", "2", "3"])
+        auto_sprint = bool(raw.get("auto_sprint", False))
         day = raw.get("day") if isinstance(raw.get("day"), str) else ""
         if day != today:
             return cls(
                 enabled=enabled, visible=visible,
                 auto_switch=auto_switch, switch_interval=switch_interval,
-                switch_keys=switch_keys, day=today, strokes={}, catches=[],
+                switch_keys=switch_keys, auto_sprint=auto_sprint,
+                day=today, strokes={}, catches=[],
             )
         return cls(
             enabled=enabled, visible=visible,
             auto_switch=auto_switch, switch_interval=switch_interval,
-            switch_keys=switch_keys, day=today,
-            strokes=raw.get("strokes"), catches=raw.get("catches"),
+            switch_keys=switch_keys, auto_sprint=auto_sprint,
+            day=today, strokes=raw.get("strokes"), catches=raw.get("catches"),
         )
 
     def to_data(self):
@@ -113,6 +117,7 @@ class SweepTracker:
             "auto_switch": self.auto_switch,
             "switch_interval": self.switch_interval,
             "switch_keys": list(self.switch_keys),
+            "auto_sprint": self.auto_sprint,
             "day": self.day,
             "strokes": {
                 region: [[list(pt) for pt in stroke] for stroke in reg_strokes if stroke]
@@ -157,6 +162,14 @@ class SweepTracker:
         if value == self.auto_switch:
             return False
         self.auto_switch = value
+        self.version += 1
+        return True
+
+    def set_auto_sprint(self, value):
+        value = bool(value)
+        if value == self.auto_sprint:
+            return False
+        self.auto_sprint = value
         self.version += 1
         return True
 

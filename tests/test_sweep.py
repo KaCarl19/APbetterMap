@@ -148,6 +148,7 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
             "sweep": {
                 "enabled": True,
                 "visible": "bad",
+                "auto_sprint": True,
                 "day": "2026-12-02",
                 "strokes": {
                     "xysg": [[[100, 200], ["bad", 1], [-50, 99999]], []],
@@ -157,6 +158,7 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
         })["sweep"]
         self.assertTrue(cleaned["enabled"])
         self.assertTrue(cleaned["visible"])
+        self.assertTrue(cleaned["auto_sprint"])
         self.assertEqual(cleaned["day"], "2026-12-02")
         self.assertEqual(cleaned["strokes"], {"xysg": [[[100.0, 200.0], [0.0, 8192.0]]]})
 
@@ -291,6 +293,8 @@ class SweepUITests(unittest.TestCase):
                 self.assertFalse(window.sweep.visible)
                 window.toggle_auto_switch()
                 self.assertTrue(window.sweep.auto_switch)
+                window.toggle_auto_sprint()
+                self.assertTrue(window.sweep.auto_sprint)
                 window.adjust_switch_interval(0.5)
                 self.assertEqual(window.sweep.switch_interval, 3.3)
                 window.manual_add_catch(prefix="异色", shiny=True)

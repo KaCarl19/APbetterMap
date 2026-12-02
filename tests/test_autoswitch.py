@@ -2,7 +2,7 @@ import ctypes as c
 import sys
 import unittest
 
-from bsm.autoswitch import INPUT, KEY_VK, AutoSwitcher
+from bsm.autoswitch import INPUT, KEY_SCANCODES, KEY_VK, AutoSprint, AutoSwitcher
 
 
 class AutoSwitchTests(unittest.TestCase):
@@ -21,11 +21,17 @@ class AutoSwitchTests(unittest.TestCase):
             key_reader=lambda vk: vk in keys_down,
         )
 
-        # Inactive or out-of-game does nothing.
-        self.assertEqual(switcher.step(1.0, active=False, game_foreground=True, located=True), (False, False))
-        self.assertEqual(switcher.step(2.0, active=True, game_foreground=False, located=True), (False, False))
-        self.assertEqual(switcher.step(3.0, active=True, game_foreground=True, located=False), (False, False))
+        # Inactive, out-of-game, unlocated, or unmounted does nothing.
+        self.assertEqual(switcher.step(1.0, active=False, game_foreground=True, located=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(2.0, active=True, game_foreground=False, located=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(3.0, active=True, game_foreground=True, located=False, mounted=True), (False, False))
+        self.assertEqual(switcher.step(4.0, active=True, game_foreground=True, located=True, mounted=False), (False, False))
         self.assertEqual(sent, [])
+
+        # Arms while mounted, then dismounting resets timer.
+        self.assertEqual(switcher.step(5.0, active=True, game_foreground=True, located=True, mounted=True), (False, False))
+        self.assertEqual(switcher.step(6.0, active=True, game_foreground=True, located=True, mounted=False), (False, False))
+        self.assertEqual(switcher.next_press, 0.0)
 
         # First eligible tick arms timer at now + 2.8s.
         self.assertEqual(switcher.step(10.0, active=True, game_foreground=True, located=True), (False, False))
@@ -70,6 +76,35 @@ class AutoSwitchTests(unittest.TestCase):
         self.assertEqual(switcher.step(12.9, active=True, game_foreground=True, located=True), (False, False))
         self.assertEqual(switcher.step(14.3, active=True, game_foreground=True, located=True), (True, False))
         self.assertEqual(sent, ["1"])
+
+    def test_auto_sprint_fires_only_when_mounted_and_dash_ready(self):
+        self.assertEqual(KEY_SCANCODES["shift"], 0x2A)
+        self.assertNotIn("shift", KEY_VK)
+
+        sprints = []
+        keys_down = set()
+        sprint = AutoSprint(
+            min_interval=1.2,
+            sender=lambda: sprints.append("shift") or True,
+            key_reader=lambda vk: vk in keys_down,
+        )
+
+        # Guards: inactive, unmounted, or dash on cooldown never fire.
+        self.assertFalse(sprint.step(1.0, active=False, game_foreground=True, located=True, mounted=True, dash_ready=True))
+        self.assertFalse(sprint.step(1.2, active=True, game_foreground=True, located=True, mounted=False, dash_ready=True))
+        self.assertFalse(sprint.step(1.4, active=True, game_foreground=True, located=True, mounted=True, dash_ready=False))
+        self.assertEqual(sprints, [])
+
+        # Modifier key held blocks sending.
+        keys_down.add(0x10)
+        self.assertFalse(sprint.step(2.0, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
+        keys_down.clear()
+
+        # Fires immediately once ready and respects min_interval.
+        self.assertTrue(sprint.step(2.2, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
+        self.assertFalse(sprint.step(2.8, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
+        self.assertTrue(sprint.step(3.5, active=True, game_foreground=True, located=True, mounted=True, dash_ready=True))
+        self.assertEqual(sprints, ["shift", "shift"])
 
 
 if __name__ == "__main__":

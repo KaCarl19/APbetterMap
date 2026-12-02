@@ -39,6 +39,7 @@ def sweep_defaults():
         "auto_switch": False,
         "switch_interval": 2.8,
         "switch_keys": ["1", "2", "3"],
+        "auto_sprint": False,
         "day": "",
         "strokes": {},
         "catches": [],
@@ -88,7 +89,7 @@ def _clean_sweep(raw):
     result = sweep_defaults()
     if not isinstance(raw, dict):
         return result
-    for key in ("enabled", "visible", "auto_switch"):
+    for key in ("enabled", "visible", "auto_switch", "auto_sprint"):
         if isinstance(raw.get(key), bool):
             result[key] = raw[key]
     interval = raw.get("switch_interval")

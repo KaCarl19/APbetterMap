@@ -265,6 +265,7 @@ class LanServer:
             "visible": bool(payload.get("visible", True)),
             "auto_switch": bool(payload.get("auto_switch", False)),
             "switch_interval": float(payload.get("switch_interval", 2.8)),
+            "auto_sprint": bool(payload.get("auto_sprint", False)),
             "radius_m": float(payload.get("radius_m", 100.0)),
             "day": str(payload.get("day", "")),
             "strokes": [[list(pt) for pt in stroke] for stroke in payload.get("strokes", ()) if stroke],
@@ -277,7 +278,7 @@ class LanServer:
             self.sweep_version += 1
 
     def enqueue_sweep_action(self, region, action, stopped):
-        if region not in REGIONS or action not in ("toggle", "visibility", "clear", "auto_switch"):
+        if region not in REGIONS or action not in ("toggle", "visibility", "clear", "auto_switch", "auto_sprint"):
             return 400
         with self.lock:
             if self._sweep_pending >= 128 or stopped.is_set():
@@ -406,7 +407,7 @@ class Handler(BaseHTTPRequestHandler):
             with self.lan.lock:
                 data = dict(self.lan.sweep_data.get(region, {
                     "enabled": False, "visible": True,
-                    "auto_switch": False, "switch_interval": 2.8, "radius_m": 100.0,
+                    "auto_switch": False, "switch_interval": 2.8, "auto_sprint": False, "radius_m": 100.0,
                     "day": "", "strokes": [], "stats": {"kibo": [0, 0], "boss": [0, 0], "egg": [0, 0]},
                     "catches": [], "catch_summary": {"total": 0, "shiny": 0, "star": 0, "variant": 0},
                 }))
