@@ -26,7 +26,7 @@ from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_po
                      viewport_image)
 from .store import DRAW_COLORS, UserStore, overlay_defaults
 from .drawing import new_stroke
-from .sweep import SWEEP_RADIUS_METERS, SweepTracker
+from .sweep import SWEEP_FOOT_RADIUS_METERS, SWEEP_RADIUS_METERS, SweepTracker
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
 from . import widgets
 from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, layer_groups, rounded,
@@ -384,7 +384,7 @@ class MapWindow:
         self.sweep_summary = tk.StringVar()
         tk.Label(sweep_card, textvariable=self.sweep_summary, bg=C.FIELD, fg=C.TEXT, anchor="w",
                  justify="left", font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=8, pady=(6, 2))
-        tk.Label(sweep_card, text="半径 100 米 · 按1/2/3或每15秒标记 · 每日 04:00 刷新",
+        tk.Label(sweep_card, text="骑乘100米 / 步行35米 · 按1/2/3或每15秒标记 · 04:00刷新",
                  bg=C.FIELD, fg=C.MUTED, anchor="w", justify="left",
                  font=("Microsoft YaHei UI", 8)).pack(fill="x", padx=8, pady=(0, 6))
 
@@ -1095,11 +1095,16 @@ class MapWindow:
             suffixes.append(f"{dist_text} · {direction(dx, dy)}")
         self.set_list(self.sweep_list, points, (p.name for p in points), suffixes)
 
+    def current_sweep_radius(self):
+        return SWEEP_RADIUS_METERS if self.mount_state.mounted else SWEEP_FOOT_RADIUS_METERS
+
     def toggle_sweep(self):
         self.sweep.set_enabled(not self.sweep.enabled)
+        if not self.sweep.enabled:
+            self.mount_state = MountState()
         self._sync_worker_sweep_flag()
         if self.sweep.enabled and self.fix and self.fix.region == self.region and self.chip.text == "已定位":
-            self.sweep.record(self.fix.region, self.fix.x, self.fix.y)
+            self.sweep.record(self.fix.region, self.fix.x, self.fix.y, radius_m=self.current_sweep_radius())
         self.on_sweep_changed(force_list=True)
 
     def toggle_sweep_visibility(self):
@@ -1856,8 +1861,14 @@ class MapWindow:
                 elif event == "catch_clear":
                     self.catch_monitor.reset()
                 elif event == "mount_state":
+                    prev_mounted = self.mount_state.mounted
                     self.mount_state = payload
                     self.update_mount_label()
+                    if (payload.mounted and not prev_mounted and self.sweep.enabled
+                            and self.fix is not None and self.chip.text == "已定位"):
+                        if self.sweep.record(self.fix.region, self.fix.x, self.fix.y,
+                                             scan_triggered=True, radius_m=SWEEP_RADIUS_METERS):
+                            self.on_sweep_changed()
                 elif event == "loading":
                     self.show_loading(payload)
                 elif event == "frame":
@@ -1882,7 +1893,7 @@ class MapWindow:
                             if not self.trail or self.trail[-1] != (fix.x, fix.y):
                                 self.trail.append((fix.x, fix.y))
                                 self.request_draw()
-                            if self.sweep.record(fix.region, fix.x, fix.y):
+                            if self.sweep.record(fix.region, fix.x, fix.y, radius_m=self.current_sweep_radius()):
                                 self.on_sweep_changed()
                         else:
                             self.sweep.break_stroke()
@@ -1930,7 +1941,8 @@ class MapWindow:
             if sprint_pressed:
                 self.autoswitch.pause_for(0.25, now)
             if located_now and (auto_pressed or manual_pressed):
-                if self.sweep.record(self.fix.region, self.fix.x, self.fix.y, mono=now, scan_triggered=True):
+                if self.sweep.record(self.fix.region, self.fix.x, self.fix.y, mono=now,
+                                     scan_triggered=True, radius_m=self.current_sweep_radius()):
                     self.on_sweep_changed()
             if (self.sweep.enabled and (self.sweep.auto_switch or self.sweep.auto_sprint)
                     and game_fg and now - self.elevated_warn_checked >= 5.0):

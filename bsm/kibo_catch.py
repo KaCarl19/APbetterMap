@@ -11,6 +11,8 @@ import numpy as np
 
 PREFIX_PATTERN = re.compile(r"(异色|星彩)([\u4e00-\u9fff]{1,10})?")
 CATCH_KEYWORDS = ("放生", "小屋", "点击空白", "空白区域", "查看详情", "家园")
+NON_CATCH_BOT_KEYWORDS = ("奇波小屋", "奇波喂食", "整理", "总评", "拖拽", "喂食", "星识", "战斗信息", "基础信息", "潜能")
+NON_CATCH_HEADER_KEYWORDS = ("奇波小屋", "奇波喂食", "小屋", "喂食")
 
 
 @dataclass(frozen=True)
@@ -240,13 +242,26 @@ def analyze_catch_frame(frame_bgr, ocr_fn=None):
     ocr = ocr_fn or default_ocr
     bot = frame_bgr[int(h * 0.76):int(h * 0.96), int(w * 0.20):int(w * 0.80)]
     bot_text = ocr(bot)
+    if any(keyword in bot_text for keyword in NON_CATCH_BOT_KEYWORDS):
+        return CatchFrame(False)
     has_bot_text = any(keyword in bot_text for keyword in CATCH_KEYWORDS)
     if not has_bot_text and ocr_fn is None:
         bot_text = ocr(_enhance_dark_text(bot))
+        if any(keyword in bot_text for keyword in NON_CATCH_BOT_KEYWORDS):
+            return CatchFrame(False)
         has_bot_text = any(keyword in bot_text for keyword in CATCH_KEYWORDS)
     has_pill = _has_green_power_pill(frame_bgr)
     if not has_bot_text and not has_pill:
         return CatchFrame(False)
+
+    if ocr_fn is None:
+        hdr = frame_bgr[0:int(h * 0.075), 0:int(w * 0.24)]
+        hdr_text = ocr(hdr)
+        if any(keyword in hdr_text for keyword in NON_CATCH_HEADER_KEYWORDS):
+            return CatchFrame(False)
+        hdr_text_enh = ocr(_enhance_white_text(hdr))
+        if any(keyword in hdr_text_enh for keyword in NON_CATCH_HEADER_KEYWORDS):
+            return CatchFrame(False)
 
     tl = frame_bgr[int(h * 0.06):int(h * 0.16), int(w * 0.01):int(w * 0.36)]
     tl_text = ocr(tl)

@@ -400,21 +400,23 @@ function drawSweep() {
   }
   sweepCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   sweepCtx.clearRect(0, 0, width, height);
-  const rScreen = ((sweep.radius_m || 100) / state.m_per_px) * zoom;
+  const rDefault = sweep.radius_m || 100;
   const isLight = (document.documentElement.dataset.theme || (systemTheme.matches ? "dark" : "light")) === "light";
   const color = isLight ? "#18a878" : "#3fd8a4";
   sweepCtx.fillStyle = color;
   sweepCtx.strokeStyle = color;
   sweepCtx.lineCap = "round";
   sweepCtx.lineJoin = "round";
-  sweepCtx.lineWidth = Math.max(1, rScreen * 2);
   for (const stroke of sweep.strokes) {
     if (!stroke || !stroke.length) continue;
+    const rMeters = (stroke[0].length >= 3 && stroke[0][2] > 0) ? stroke[0][2] : rDefault;
+    const rScreen = (rMeters / state.m_per_px) * zoom;
     if (stroke.length === 1) {
       sweepCtx.beginPath();
       sweepCtx.arc(...screen(stroke[0][0], stroke[0][1]), Math.max(.5, rScreen), 0, Math.PI * 2);
       sweepCtx.fill();
     } else {
+      sweepCtx.lineWidth = Math.max(1, rScreen * 2);
       sweepCtx.beginPath();
       sweepCtx.moveTo(...screen(stroke[0][0], stroke[0][1]));
       for (let i = 1; i < stroke.length; i++) sweepCtx.lineTo(...screen(stroke[i][0], stroke[i][1]));

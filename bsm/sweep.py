@@ -12,6 +12,7 @@ from .render import METERS_PER_PIXEL
 from .store import BEIJING
 
 SWEEP_RADIUS_METERS = 100.0
+SWEEP_FOOT_RADIUS_METERS = 35.0
 SCAN_INTERVAL_SECONDS = 15.0
 MASK_SCALE = 4
 MASK_SIZE = SIZE // MASK_SCALE
@@ -42,9 +43,24 @@ def _time_text(now=None):
     return dt.strftime("%H:%M:%S")
 
 
-def radius_px(region):
-    """返回指定区域 100 米对应的地图像素半径。"""
-    return SWEEP_RADIUS_METERS / METERS_PER_PIXEL[region]
+def radius_px(region, radius_m=SWEEP_RADIUS_METERS):
+    """返回指定区域对应半径（默认 100 米）的地图像素半径。"""
+    return float(radius_m) / METERS_PER_PIXEL[region]
+
+
+def _point_radius(pt):
+    if len(pt) >= 3:
+        return round(min(200.0, max(5.0, float(pt[2]))), 1)
+    return SWEEP_RADIUS_METERS
+
+
+def _clean_point(pt):
+    x, y = float(pt[0]), float(pt[1])
+    if len(pt) >= 3:
+        r_m = round(min(200.0, max(5.0, float(pt[2]))), 1)
+        if abs(r_m - SWEEP_RADIUS_METERS) >= 0.05:
+            return [x, y, r_m]
+    return [x, y]
 
 
 def _mask_point(x, y):
@@ -73,7 +89,7 @@ class SweepTracker:
                 if not isinstance(region, str) or not isinstance(reg_strokes, list):
                     continue
                 cleaned = [
-                    [[float(pt[0]), float(pt[1])] for pt in stroke]
+                    [_clean_point(pt) for pt in stroke]
                     for stroke in reg_strokes if isinstance(stroke, list) and stroke
                 ]
                 if cleaned:
@@ -199,25 +215,25 @@ class SweepTracker:
         t = perf_counter() if mono is None else mono
         return max(0.0, SCAN_INTERVAL_SECONDS - (t - self._last_scan_mono))
 
-    def _mask_radius(self, region):
-        return max(1, round(radius_px(region) / MASK_SCALE))
+    def _mask_radius(self, region, radius_m=SWEEP_RADIUS_METERS):
+        return max(1, round(radius_px(region, radius_m) / MASK_SCALE))
 
     def _rasterize(self, region):
         reg_strokes = self.strokes.get(region)
         if not reg_strokes or region not in METERS_PER_PIXEL:
             return None
         mask = np.zeros((MASK_SIZE, MASK_SIZE), dtype=np.uint8)
-        r = self._mask_radius(region)
-        thickness = max(1, 2 * r)
         for stroke in reg_strokes:
             if not stroke:
                 continue
-            prev = _mask_point(*stroke[0])
+            r = self._mask_radius(region, _point_radius(stroke[0]))
+            prev = _mask_point(stroke[0][0], stroke[0][1])
             cv2.circle(mask, prev, r, 255, -1)
             for pt in stroke[1:]:
-                curr = _mask_point(*pt)
-                cv2.line(mask, prev, curr, 255, thickness)
-                cv2.circle(mask, curr, r, 255, -1)
+                pr = self._mask_radius(region, _point_radius(pt))
+                curr = _mask_point(pt[0], pt[1])
+                cv2.line(mask, prev, curr, 255, max(1, 2 * pr))
+                cv2.circle(mask, curr, pr, 255, -1)
                 prev = curr
         self.masks[region] = mask
         return mask
@@ -231,15 +247,16 @@ class SweepTracker:
                 self.masks[region] = mask
         return mask
 
-    def stamp_scan(self, region, x, y, now=None, mono=None):
-        """在指定位置标记一次 100 米半径扫描圆（用于按扫描触发模式或手动/自动切人触发）。"""
+    def stamp_scan(self, region, x, y, now=None, mono=None, radius_m=SWEEP_RADIUS_METERS):
+        """在指定位置标记一次扫描圆（骑乘 100 米 / 步行 35 米）。"""
         did_reset = self.ensure_fresh_day(now)
         if not self.enabled or region not in METERS_PER_PIXEL:
             return did_reset
         t = perf_counter() if mono is None else mono
         px = round(min(float(SIZE), max(0.0, float(x))), 1)
         py = round(min(float(SIZE), max(0.0, float(y))), 1)
-        pt = [px, py]
+        r_m = round(min(200.0, max(5.0, float(radius_m))), 1)
+        pt = [px, py] if abs(r_m - SWEEP_RADIUS_METERS) < 0.05 else [px, py, r_m]
         reg_strokes = self.strokes.setdefault(region, [])
         total = sum(len(stroke) for stroke in reg_strokes)
         if total >= MAX_POINTS_PER_REGION:
@@ -249,20 +266,21 @@ class SweepTracker:
 
         if reg_strokes and len(reg_strokes[-1]) == 1:
             prev = reg_strokes[-1][0]
-            if math.hypot(px - prev[0], py - prev[1]) * METERS_PER_PIXEL[region] < 2.0:
+            if (math.hypot(px - prev[0], py - prev[1]) * METERS_PER_PIXEL[region] < 2.0
+                    and r_m <= _point_radius(prev)):
                 self._last_scan_mono = t
                 self._last_region = region
                 return did_reset
 
         mask = self._ensure_mask(region)
         reg_strokes.append([pt])
-        cv2.circle(mask, _mask_point(px, py), self._mask_radius(region), 255, -1)
+        cv2.circle(mask, _mask_point(px, py), self._mask_radius(region, r_m), 255, -1)
         self._last_scan_mono = t
         self._last_region = region
         self.version += 1
         return True
 
-    def record(self, region, x, y, now=None, mono=None, scan_triggered=False):
+    def record(self, region, x, y, now=None, mono=None, scan_triggered=False, radius_m=SWEEP_RADIUS_METERS):
         t = perf_counter() if mono is None else mono
         did_reset = self.ensure_fresh_day(now)
         if not self.enabled or region not in METERS_PER_PIXEL:
@@ -272,7 +290,7 @@ class SweepTracker:
                or self._last_region != region
                or (t - self._last_scan_mono >= SCAN_INTERVAL_SECONDS))
         if due:
-            return self.stamp_scan(region, x, y, now=now, mono=t) or did_reset
+            return self.stamp_scan(region, x, y, now=now, mono=t, radius_m=radius_m) or did_reset
         return did_reset
 
     def clear(self, region=None):

@@ -121,11 +121,15 @@ def _clean_sweep(raw):
                 for pt in stroke:
                     if total >= _SWEEP_MAX_POINTS:
                         break
-                    if (isinstance(pt, (list, tuple)) and len(pt) == 2
+                    if (isinstance(pt, (list, tuple)) and len(pt) in (2, 3)
                             and _number(pt[0]) and _number(pt[1])):
                         px = round(min(float(SIZE), max(0.0, float(pt[0]))), 1)
                         py = round(min(float(SIZE), max(0.0, float(pt[1]))), 1)
-                        kept_pts.append([px, py])
+                        if len(pt) == 3 and _number(pt[2]):
+                            r_m = round(min(200.0, max(5.0, float(pt[2]))), 1)
+                            kept_pts.append([px, py] if abs(r_m - 100.0) < 0.05 else [px, py, r_m])
+                        else:
+                            kept_pts.append([px, py])
                         total += 1
                 if kept_pts:
                     kept_strokes.append(kept_pts)

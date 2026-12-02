@@ -15,7 +15,14 @@ from bsm.lan import LanServer
 from bsm.poi import POIIndex, Point
 from bsm.render import METERS_PER_PIXEL, viewport_image
 from bsm.store import BEIJING, UserStore, sanitize, sweep_defaults
-from bsm.sweep import SCAN_INTERVAL_SECONDS, SWEEP_RADIUS_METERS, SweepTracker, radius_px, sweep_day_key
+from bsm.sweep import (
+    SCAN_INTERVAL_SECONDS,
+    SWEEP_FOOT_RADIUS_METERS,
+    SWEEP_RADIUS_METERS,
+    SweepTracker,
+    radius_px,
+    sweep_day_key,
+)
 import bsm.ui as ui
 
 
@@ -107,6 +114,22 @@ class SweepRecordingTests(unittest.TestCase):
         self.assertTrue(tracker.record("fls", after_x, 1200, now=now, mono=36.0))
         self.assertTrue(tracker.is_covered("fls", after_x, 1200))
 
+    def test_unmounted_35m_and_mounted_100m_upgrade(self):
+        now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
+        tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
+        px_per_m = 1.0 / METERS_PER_PIXEL["xysg"]
+
+        # Unmounted records 35m radius: covers 25m away, does NOT cover 60m away.
+        self.assertTrue(tracker.record("xysg", 2000, 2000, now=now, mono=10.0, radius_m=SWEEP_FOOT_RADIUS_METERS))
+        self.assertEqual(tracker.strokes["xysg"][-1], [[2000.0, 2000.0, 35.0]])
+        self.assertTrue(tracker.is_covered("xysg", 2000 + 25 * px_per_m, 2000))
+        self.assertFalse(tracker.is_covered("xysg", 2000 + 60 * px_per_m, 2000))
+
+        # Mounting up at the same position (< 2m) upgrades to 100m without being skipped by dedup.
+        self.assertTrue(tracker.record("xysg", 2000, 2000, now=now, mono=12.0,
+                                       scan_triggered=True, radius_m=SWEEP_RADIUS_METERS))
+        self.assertTrue(tracker.is_covered("xysg", 2000 + 60 * px_per_m, 2000))
+
     def test_catches_add_upgrade_undo_and_summary(self):
         now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
         tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
@@ -151,7 +174,7 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
                 "auto_sprint": True,
                 "day": "2026-12-02",
                 "strokes": {
-                    "xysg": [[[100, 200], ["bad", 1], [-50, 99999]], []],
+                    "xysg": [[[100, 200, 35], ["bad", 1], [-50, 99999, 100]], []],
                     123: [[[1, 2]]],
                 },
             }
@@ -160,7 +183,7 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
         self.assertTrue(cleaned["visible"])
         self.assertTrue(cleaned["auto_sprint"])
         self.assertEqual(cleaned["day"], "2026-12-02")
-        self.assertEqual(cleaned["strokes"], {"xysg": [[[100.0, 200.0], [0.0, 8192.0]]]})
+        self.assertEqual(cleaned["strokes"], {"xysg": [[[100.0, 200.0, 35.0], [0.0, 8192.0]]]})
 
         with TemporaryDirectory() as directory:
             path = Path(directory) / "user.json"

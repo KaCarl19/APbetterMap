@@ -55,6 +55,16 @@ class KiboCatchTests(unittest.TestCase):
         bright_without_keywords = np.full((720, 1280, 3), 230, dtype=np.uint8)
         self.assertFalse(analyze_catch_frame(bright_without_keywords, ocr_fn=lambda _: "").is_catch_screen)
 
+        kibo_house_rainbow = _make_catch_canvas(rainbow=True)
+        self.assertFalse(analyze_catch_frame(
+            kibo_house_rainbow,
+            ocr_fn=lambda crop: "放生 整理 总评" if crop.shape[1] > 600 else "60 星彩森彩灵蝶",
+        ).is_catch_screen)
+        self.assertFalse(analyze_catch_frame(
+            kibo_house_rainbow,
+            ocr_fn=lambda crop: "奇波小屋 放生" if crop.shape[1] > 600 else "",
+        ).is_catch_screen)
+
     def test_detects_normal_variant_star_and_rainbow_talent(self):
         def fake_ocr(tl_text, bot_text="一键放生 选择小屋"):
             return lambda crop: bot_text if crop.shape[1] > 600 else tl_text
