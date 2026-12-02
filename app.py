@@ -265,7 +265,8 @@ class LiveWorker:
                         catch_result = analyze_catch_frame(full_frame)
                         if catch_result.is_catch_screen:
                             catch_screen_active = True
-                            self.events.put(("catch_frame", catch_result))
+                            shot = full_frame.copy() if catch_result.is_special else None
+                            self.events.put(("catch_frame", (catch_result, shot)))
                         elif catch_screen_active:
                             catch_screen_active = False
                             self.events.put(("catch_clear", None))

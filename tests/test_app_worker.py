@@ -81,10 +81,14 @@ class WorkerTests(unittest.TestCase):
 
         self.assertEqual(capture.grab_client.call_count, 2)
         analyze_mock.assert_called_once_with(full_frame)
-        events = [evt for evt, _ in worker.drain()]
+        raw_events = list(worker.drain())
+        events = [evt for evt, _ in raw_events]
         self.assertIn("catch_frame", events)
         self.assertIn("catch_clear", events)
         self.assertLess(events.index("catch_frame"), events.index("catch_clear"))
+        catch_payload = next(pl for evt, pl in raw_events if evt == "catch_frame")
+        self.assertEqual(catch_payload[0], detected)
+        self.assertEqual(catch_payload[1].shape, full_frame.shape)
 
     def test_mount_state_emits_when_located_and_resets_when_lost(self):
         worker = app.LiveWorker(15, "xysg")

@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tempfile
@@ -152,6 +152,12 @@ def _clean_sweep(raw):
             prefix = entry.get("prefix", "")
             shiny = entry.get("shiny", False)
             source = entry.get("source", "auto")
+            raw_image = entry.get("image", "")
+            image = ""
+            if isinstance(raw_image, str) and raw_image:
+                p = PurePosixPath(raw_image.replace("\\", "/"))
+                if not p.is_absolute() and ".." not in p.parts:
+                    image = p.as_posix()[:200]
             if (isinstance(cid, str) and cid and isinstance(ctime, str)
                     and isinstance(region, str) and _number(x) and _number(y)
                     and isinstance(name, str) and prefix in ("", "异色", "星彩")
@@ -166,6 +172,7 @@ def _clean_sweep(raw):
                     "prefix": prefix,
                     "shiny": shiny,
                     "source": source,
+                    "image": image,
                 })
         result["catches"] = kept_catches
     return result

@@ -281,7 +281,9 @@ async function sendSweepAction(action) {
 }
 $("sweepBtn").onclick = () => sendSweepAction("toggle");
 $("sweepVis").onclick = () => sendSweepAction("visibility");
-$("sweepClear").onclick = () => sendSweepAction("clear");
+$("sweepClear").onclick = () => {
+  if (confirm("确定要清空本图今日已记录的扫图覆盖吗？")) sendSweepAction("clear");
+};
 function iconPath(p) {
   return "/icons/" + (p.done ? "done" : categories[p.category].icon) + ".png?v=" + state.icons;
 }

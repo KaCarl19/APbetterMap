@@ -20,7 +20,9 @@ from bsm.sweep import (
     SWEEP_FOOT_RADIUS_METERS,
     SWEEP_RADIUS_METERS,
     SweepTracker,
+    delete_catch_image,
     radius_px,
+    save_catch_image,
     sweep_day_key,
 )
 import bsm.ui as ui
@@ -167,6 +169,34 @@ class SweepRecordingTests(unittest.TestCase):
 class SweepPersistenceAndRenderTests(unittest.TestCase):
     def test_store_sanitizes_and_excludes_from_export(self):
         self.assertEqual(sanitize({})["sweep"], sweep_defaults())
+        sanitized_catches = sanitize({
+            "sweep": {
+                "catches": [{"id": "c1", "time": "03:50:00", "region": "xysg", "x": 1000, "y": 1000,
+                             "name": "星彩", "prefix": "星彩", "shiny": False, "source": "auto",
+                             "image": "data/catches/2026-12-02/120000_xysg_星彩_c1.jpg"},
+                            {"id": "c2", "time": "03:51:00", "region": "xysg", "x": 1000, "y": 1000,
+                             "name": "异色", "prefix": "异色", "shiny": False, "source": "auto",
+                             "image": "../../evil.jpg"}],
+            }
+        })["sweep"]["catches"]
+        self.assertEqual(len(sanitized_catches), 2)
+        self.assertEqual(sanitized_catches[0]["image"], "data/catches/2026-12-02/120000_xysg_星彩_c1.jpg")
+        self.assertEqual(sanitized_catches[1]["image"], "")
+
+        # Catch screenshot save / overwrite / delete on Chinese path
+        with TemporaryDirectory() as directory:
+            root_dir = Path(directory)
+            frame = np.full((120, 200, 3), (80, 140, 200), dtype=np.uint8)
+            rel1 = save_catch_image(frame, "2026-12-02", "abc123", "xysg", "星彩蒜绒", root=root_dir)
+            self.assertTrue(rel1.startswith("data/catches/2026-12-02/"))
+            self.assertTrue((root_dir / rel1).is_file())
+            rel2 = save_catch_image(frame, "2026-12-02", "abc123", "xysg", "星彩蒜绒",
+                                    root=root_dir, existing_rel=rel1)
+            self.assertEqual(rel1, rel2)
+            self.assertFalse(delete_catch_image("../outside.jpg", root=root_dir))
+            self.assertTrue(delete_catch_image(rel1, root=root_dir))
+            self.assertFalse((root_dir / rel1).exists())
+
         cleaned = sanitize({
             "sweep": {
                 "enabled": True,
@@ -316,6 +346,8 @@ class SweepUITests(unittest.TestCase):
                 self.assertFalse(window.sweep.visible)
                 window.toggle_auto_switch()
                 self.assertTrue(window.sweep.auto_switch)
+                self.assertIn("自动切人", window.auto_switch_btn.label)
+                self.assertNotIn("自动123", window.auto_switch_btn.label)
                 window.toggle_auto_sprint()
                 self.assertTrue(window.sweep.auto_sprint)
                 window.adjust_switch_interval(0.5)
@@ -324,10 +356,30 @@ class SweepUITests(unittest.TestCase):
                 self.assertIn("今日特殊奇波：1 只", window.catch_summary_var.get())
                 self.assertNotIn("/ 15", window.catch_summary_var.get())
                 self.assertNotIn("/ 9", window.catch_summary_var.get())
+
+                # Verify gallery window opens and closes cleanly with saved catch image
+                with mock.patch.object(ui, "ROOT", Path(directory)):
+                    sample = np.full((90, 160, 3), 120, dtype=np.uint8)
+                    rel_img = save_catch_image(sample, window.sweep.day, "g1", "xysg", "星彩蒜绒", root=directory)
+                    window.sweep.add_catch("xysg", 1050.0, 1000.0, name="星彩蒜绒", prefix="星彩",
+                                           shiny=True, image=rel_img)
+                    window.open_catch_gallery()
+                    self.assertIsNotNone(window.catch_gallery)
+                    self.assertTrue(window.catch_gallery.winfo_exists())
+                    self.assertGreaterEqual(len(window._gallery_items), 1)
+                    window.catch_gallery.destroy()
+                    window.undo_last_catch()
+
                 window.undo_last_catch()
                 self.assertIn("今日特殊奇波：0 只", window.catch_summary_var.get())
                 window.toggle_theme()
-                window.clear_sweep_region()
+
+                # Cancel confirmation keeps strokes; confirm clears them
+                with mock.patch.object(ui.messagebox, "askyesno", return_value=False):
+                    window.confirm_clear_sweep_region()
+                self.assertTrue(window.sweep.strokes.get("xysg"))
+                with mock.patch.object(ui.messagebox, "askyesno", return_value=True):
+                    window.confirm_clear_sweep_region()
                 self.assertEqual(window.sweep.strokes, {})
                 window.worker.stop.set()
             finally:

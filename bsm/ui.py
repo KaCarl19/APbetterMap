@@ -3,22 +3,26 @@ from concurrent.futures import Future
 from itertools import chain
 import logging
 import math
+import os
+from pathlib import Path
 from queue import Empty
 from threading import Thread
 from time import perf_counter, time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 import webbrowser
 
-from PIL import ImageTk
+import cv2
+from PIL import Image, ImageTk
 
 from .autoswitch import AutoSprint, AutoSwitcher, is_elevated_mismatch
 from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
                       suppress_startup_activation)
 from .config import save
 from .hotkey import parse_hotkey
+from .imageio import imread_any
 from .kibo_catch import CatchMonitor
-from .mapdata import REGIONS, SIZE
+from .mapdata import REGIONS, ROOT, SIZE
 from .mount import MountState
 from .overlay import OverlayWindow, WARNING
 from .poi import Point, direction, enabled
@@ -26,7 +30,8 @@ from .render import (METERS_PER_PIXEL, pin, player_marker, scale_pill, screen_po
                      viewport_image)
 from .store import DRAW_COLORS, UserStore, overlay_defaults
 from .drawing import new_stroke
-from .sweep import SWEEP_FOOT_RADIUS_METERS, SWEEP_RADIUS_METERS, SweepTracker
+from .sweep import (SWEEP_FOOT_RADIUS_METERS, SWEEP_RADIUS_METERS, SweepTracker,
+                    delete_catch_image, save_catch_image)
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
 from . import widgets
 from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, layer_groups, rounded,
@@ -122,6 +127,9 @@ class MapWindow:
         self.catch_monitor = CatchMonitor()
         self.last_located_fix = None
         self.catch_items = []
+        self.catch_gallery = None
+        self._gallery_photo = None
+        self._gallery_items = []
         self.elevated_warn_checked = 0.0
         self.elevated_mismatch = False
         self._sync_worker_sweep_flag()
@@ -329,13 +337,16 @@ class MapWindow:
         Pill(progress_row, self.import_progress, "⇧ 导入进度").pack(side="left", padx=6)
 
         sweep_actions = ttk.Frame(self.sweep_tab)
-        sweep_actions.pack(fill="x", pady=(0, 5))
+        sweep_actions.pack(fill="x", pady=(0, 2))
         self.sweep_toggle_btn = Pill(sweep_actions, self.toggle_sweep, "开启扫图", kind="primary")
         self.sweep_toggle_btn.pack(side="left")
         self.sweep_vis_btn = Pill(sweep_actions, self.toggle_sweep_visibility, "● 覆盖显示", compact=True)
         self.sweep_vis_btn.pack(side="left", padx=4)
-        self.sweep_clear_btn = Pill(sweep_actions, self.clear_sweep_region, "清空本图", kind="danger", compact=True)
+        self.sweep_clear_btn = Pill(sweep_actions, self.confirm_clear_sweep_region, "清空本图", kind="danger", compact=True)
         self.sweep_clear_btn.pack(side="right")
+
+        ttk.Label(self.sweep_tab, text="每日 04:00 自动刷新", style="Muted.TLabel",
+                  font=("Microsoft YaHei UI", 8)).pack(anchor="e", pady=(0, 4))
 
         sweep_mode_row = ttk.Frame(self.sweep_tab)
         sweep_mode_row.pack(fill="x", pady=(0, 5))
@@ -345,7 +356,7 @@ class MapWindow:
 
         sweep_switch_row = ttk.Frame(self.sweep_tab)
         sweep_switch_row.pack(fill="x", pady=(0, 2))
-        self.auto_switch_btn = Pill(sweep_switch_row, self.toggle_auto_switch, "○ 自动123", compact=True)
+        self.auto_switch_btn = Pill(sweep_switch_row, self.toggle_auto_switch, "○ 自动切人", compact=True)
         self.auto_switch_btn.pack(side="left")
         Pill(sweep_switch_row, lambda: self.adjust_switch_interval(-0.5), "−", compact=True).pack(
             side="left", padx=(6, 2))
@@ -370,7 +381,7 @@ class MapWindow:
         tk.Label(catch_card, textvariable=self.catch_summary_var, bg=C.FIELD, fg=C.TEXT, anchor="w",
                  justify="left", font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=8, pady=(6, 4))
         catch_btns = tk.Frame(catch_card, bg=C.FIELD)
-        catch_btns.pack(fill="x", padx=6, pady=(0, 6))
+        catch_btns.pack(fill="x", padx=6, pady=(0, 4))
         Pill(catch_btns, lambda: self.manual_add_catch(prefix="异色", shiny=False), "+ 异色",
              compact=True, background=C.FIELD).pack(side="left", padx=(0, 3))
         Pill(catch_btns, lambda: self.manual_add_catch(prefix="星彩", shiny=False), "+ 星彩",
@@ -378,13 +389,20 @@ class MapWindow:
         Pill(catch_btns, lambda: self.manual_add_catch(prefix="", shiny=True), "+ 闪光",
              compact=True, background=C.FIELD).pack(side="left", padx=(0, 3))
         Pill(catch_btns, self.undo_last_catch, "撤销", compact=True, background=C.FIELD).pack(side="right")
+        catch_view_row = tk.Frame(catch_card, bg=C.FIELD)
+        catch_view_row.pack(fill="x", padx=6, pady=(0, 6))
+        self.catch_gallery_btn = Pill(catch_view_row, self.open_catch_gallery, "📷 查看截图",
+                                      compact=True, background=C.FIELD)
+        self.catch_gallery_btn.pack(side="left")
+        Pill(catch_view_row, self.open_catch_folder, "截图目录",
+             compact=True, background=C.FIELD).pack(side="right")
 
         sweep_card = tk.Frame(self.sweep_tab, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
         sweep_card.pack(fill="x", pady=(0, 6))
         self.sweep_summary = tk.StringVar()
         tk.Label(sweep_card, textvariable=self.sweep_summary, bg=C.FIELD, fg=C.TEXT, anchor="w",
                  justify="left", font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=8, pady=(6, 2))
-        tk.Label(sweep_card, text="骑乘100米 / 步行35米 · 按1/2/3或每15秒标记 · 04:00刷新",
+        tk.Label(sweep_card, text="骑乘100米 / 步行35米 · 按1/2/3或每15秒标记",
                  bg=C.FIELD, fg=C.MUTED, anchor="w", justify="left",
                  font=("Microsoft YaHei UI", 8)).pack(fill="x", padx=8, pady=(0, 6))
 
@@ -1000,7 +1018,7 @@ class MapWindow:
         self.sweep_toggle_btn.update_label("暂停扫图" if self.sweep.enabled else "开启扫图", self.sweep.enabled)
         self.sweep_vis_btn.update_label("● 覆盖显示" if self.sweep.visible else "○ 覆盖隐藏", self.sweep.visible)
         self.auto_switch_btn.update_label(
-            "● 自动123" if self.sweep.auto_switch else "○ 自动123", self.sweep.auto_switch
+            "● 自动切人" if self.sweep.auto_switch else "○ 自动切人", self.sweep.auto_switch
         )
         self.switch_interval_text.set(f"{self.sweep.switch_interval:.1f}s")
         self.auto_sprint_btn.update_label(
@@ -1017,6 +1035,11 @@ class MapWindow:
         self.catch_summary_var.set(
             f"今日特殊奇波：{cs['total']} 只（星彩 {cs['star']} · 异色 {cs['variant']} · 闪光 {cs['shiny']}）"
         )
+        if hasattr(self, "catch_gallery_btn"):
+            img_count = sum(1 for c in self.sweep.catches if c.get("image"))
+            self.catch_gallery_btn.update_label(
+                f"📷 查看截图({img_count})" if img_count else "📷 查看截图"
+            )
 
         st = self.get_sweep_stats()
         kc, kt = st["kibo"]
@@ -1035,7 +1058,7 @@ class MapWindow:
                 shiny_note = f"(闪{cs['shiny']})" if cs["shiny"] > 0 else ""
                 parts.append(f"特殊 {cs['total']}{shiny_note}")
             if self.sweep.enabled and self.sweep.auto_switch:
-                parts.append("自动123")
+                parts.append("自动切人")
             if self.sweep.enabled and self.sweep.auto_sprint:
                 parts.append("自动冲刺")
             self.sweep_status.set(" · ".join(parts))
@@ -1136,8 +1159,24 @@ class MapWindow:
     def undo_last_catch(self):
         removed = self.sweep.undo_catch()
         if removed is not None:
+            if removed.get("image"):
+                delete_catch_image(removed["image"])
             self.on_sweep_changed(force_list=False)
+            if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
+                self.refresh_catch_gallery()
             self.status.set("已撤销最近一条特殊奇波记录")
+
+    def confirm_clear_sweep_region(self):
+        if not self.sweep.strokes.get(self.region):
+            self.clear_sweep_region()
+            return
+        ok = messagebox.askyesno(
+            "确认清空",
+            f"确定要清空「{REGIONS[self.region]}」今日已记录的扫图覆盖吗？",
+            parent=self.root,
+        )
+        if ok:
+            self.clear_sweep_region()
 
     def clear_sweep_region(self, region=None):
         target = region or self.region
@@ -1146,6 +1185,177 @@ class MapWindow:
         else:
             self.sweep.break_stroke()
             self.refresh_sweep_ui(force_list=True)
+
+    def _collect_catch_gallery_items(self):
+        items = []
+        seen_paths = set()
+        for entry in reversed(self.sweep.catches):
+            rel = entry.get("image", "")
+            abs_path = (ROOT / rel).resolve() if rel else None
+            if abs_path is not None:
+                seen_paths.add(abs_path)
+            tag = entry.get("name") or entry.get("prefix") or "闪光奇波"
+            if entry.get("shiny") and "闪" not in tag:
+                tag = f"{tag} · 闪光"
+            reg_name = REGIONS.get(entry.get("region", ""), entry.get("region", ""))
+            pic_flag = " [图]" if (abs_path is not None and abs_path.is_file()) else " [无图]"
+            items.append({
+                "title": f"{entry.get('time', '')} {tag}{pic_flag}".strip(),
+                "detail": f"{self.sweep.day} {entry.get('time', '')} · {reg_name} · {tag}",
+                "path": abs_path if (abs_path is not None and abs_path.is_file()) else None,
+                "region": entry.get("region"),
+                "x": entry.get("x"),
+                "y": entry.get("y"),
+            })
+        catches_dir = ROOT / "data" / "catches"
+        if catches_dir.is_dir():
+            files = sorted(
+                (p for p in catches_dir.rglob("*.jpg") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for path in files:
+                resolved = path.resolve()
+                if resolved in seen_paths:
+                    continue
+                items.append({
+                    "title": f"{path.parent.name} {path.stem}",
+                    "detail": f"{path.parent.name} · {path.name}",
+                    "path": resolved,
+                    "region": None,
+                    "x": None,
+                    "y": None,
+                })
+        return items
+
+    def open_catch_folder(self):
+        catches_dir = ROOT / "data" / "catches"
+        try:
+            catches_dir.mkdir(parents=True, exist_ok=True)
+            if hasattr(os, "startfile"):
+                os.startfile(str(catches_dir))
+        except OSError:
+            self.status.set(f"截图目录：{catches_dir}")
+
+    def open_catch_gallery(self):
+        if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
+            self.refresh_catch_gallery()
+            self.catch_gallery.deiconify()
+            self.catch_gallery.lift()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("特殊奇波截图记录")
+        win.geometry("920x580")
+        win.minsize(640, 420)
+        win.configure(bg=C.PANEL)
+        self.catch_gallery = win
+
+        body = tk.Frame(win, bg=C.PANEL)
+        body.pack(fill="both", expand=True, padx=10, pady=10)
+
+        left = tk.Frame(body, bg=C.FIELD, width=250, highlightthickness=1, highlightbackground=C.BORDER)
+        left.pack(side="left", fill="y", padx=(0, 8))
+        left.pack_propagate(False)
+        tk.Label(left, text="捕捉记录（含历史截图）", bg=C.FIELD, fg=C.TEXT, anchor="w",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(fill="x", padx=8, pady=(8, 4))
+        self.gallery_list = tk.Listbox(
+            left, bg=C.FIELD, fg=C.TEXT, selectbackground=C.SELECTED, selectforeground=C.TEXT,
+            borderwidth=0, highlightthickness=0, activestyle="none", font=("Microsoft YaHei UI", 9),
+        )
+        self.gallery_list.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        self.gallery_list.bind("<<ListboxSelect>>", lambda _: self._show_gallery_selection())
+
+        right = tk.Frame(body, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
+        right.pack(side="right", fill="both", expand=True)
+        self.gallery_info = tk.StringVar(value="暂无截图记录")
+        tk.Label(right, textvariable=self.gallery_info, bg=C.FIELD, fg=C.TEXT, anchor="w",
+                 font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=10, pady=(8, 4))
+        self.gallery_preview = tk.Label(right, bg=C.CANVAS, fg=C.MUTED, text="暂无截图",
+                                        font=("Microsoft YaHei UI", 10))
+        self.gallery_preview.pack(fill="both", expand=True, padx=10, pady=4)
+        self.gallery_preview.bind("<Configure>", lambda _: self._show_gallery_selection())
+
+        btn_bar = tk.Frame(right, bg=C.FIELD)
+        btn_bar.pack(fill="x", padx=10, pady=(4, 8))
+        Pill(btn_bar, self._jump_to_gallery_catch, "定位到地图", compact=True, background=C.FIELD).pack(
+            side="left", padx=(0, 6))
+        Pill(btn_bar, self._open_selected_catch_file, "打开原图", compact=True, background=C.FIELD).pack(
+            side="left", padx=(0, 6))
+        Pill(btn_bar, self.open_catch_folder, "打开文件夹", compact=True, background=C.FIELD).pack(side="left")
+
+        win.protocol("WM_DELETE_WINDOW", lambda: win.destroy())
+        self.refresh_catch_gallery()
+
+    def refresh_catch_gallery(self):
+        if self.catch_gallery is None or not self.catch_gallery.winfo_exists():
+            return
+        self._gallery_items = self._collect_catch_gallery_items()
+        self.gallery_list.delete(0, tk.END)
+        for item in self._gallery_items:
+            self.gallery_list.insert(tk.END, item["title"])
+        if self._gallery_items:
+            self.gallery_list.selection_clear(0, tk.END)
+            self.gallery_list.selection_set(0)
+            self.gallery_list.activate(0)
+        self._show_gallery_selection()
+
+    def _selected_gallery_item(self):
+        if self.catch_gallery is None or not self.catch_gallery.winfo_exists():
+            return None
+        sel = self.gallery_list.curselection()
+        if not sel:
+            return None
+        idx = sel[0]
+        return self._gallery_items[idx] if 0 <= idx < len(self._gallery_items) else None
+
+    def _show_gallery_selection(self):
+        item = self._selected_gallery_item()
+        if item is None:
+            self._gallery_photo = None
+            self.gallery_info.set("暂无特殊奇波截图记录")
+            self.gallery_preview.configure(image="", text="触发特殊奇波抓捕结算后会自动保存截图到这里")
+            return
+        self.gallery_info.set(item["detail"])
+        path = item["path"]
+        if path is None or not path.is_file():
+            self._gallery_photo = None
+            self.gallery_preview.configure(image="", text="该记录未关联截图文件（手动添加或文件已移除）")
+            return
+        bgr = imread_any(path)
+        if bgr is None or bgr.size == 0:
+            self._gallery_photo = None
+            self.gallery_preview.configure(image="", text=f"无法读取截图：{path.name}")
+            return
+        pw = max(320, self.gallery_preview.winfo_width() - 8)
+        ph = max(200, self.gallery_preview.winfo_height() - 8)
+        ih, iw = bgr.shape[:2]
+        scale = min(pw / iw, ph / ih, 1.0)
+        dw, dh = max(1, round(iw * scale)), max(1, round(ih * scale))
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        img = Image.fromarray(rgb)
+        if dw != iw or dh != ih:
+            img = img.resize((dw, dh), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(img)
+        self._gallery_photo = photo
+        self.gallery_preview.configure(image=photo, text="")
+
+    def _jump_to_gallery_catch(self):
+        item = self._selected_gallery_item()
+        if not item or not item.get("region") or item.get("x") is None or item.get("y") is None:
+            return
+        self.follow = False
+        self.update_follow()
+        self.set_region(item["region"])
+        self.center = (float(item["x"]), float(item["y"]))
+        self.request_draw()
+
+    def _open_selected_catch_file(self):
+        item = self._selected_gallery_item()
+        if item and item["path"] is not None and item["path"].is_file() and hasattr(os, "startfile"):
+            try:
+                os.startfile(str(item["path"]))
+            except OSError:
+                pass
 
     def on_sweep_changed(self, force_list=False):
         self._sync_worker_sweep_flag()
@@ -1502,7 +1712,7 @@ class MapWindow:
                     self.status.set("已暂停自动切人与自动冲刺")
                 else:
                     self.toggle_auto_switch()
-                    self.status.set("已开启自动按 1/2/3 切人")
+                    self.status.set("已开启自动切人")
             elif event == "sweep_switch_conflict":
                 pass
             elif self.overlay.editing:
@@ -1836,9 +2046,10 @@ class MapWindow:
                 elif event == "status":
                     self.status.set(payload)
                 elif event == "catch_frame":
+                    cf_payload, catch_bgr = payload if isinstance(payload, tuple) else (payload, None)
                     now_event = perf_counter()
                     self.autoswitch.pause_for(2.5, now_event)
-                    action = self.catch_monitor.evaluate(payload, now_event)
+                    action = self.catch_monitor.evaluate(cf_payload, now_event)
                     if action:
                         if action[0] == "new":
                             cf = action[1]
@@ -1847,17 +2058,39 @@ class MapWindow:
                                 reg, cx, cy, name=cf.name, prefix=cf.prefix, shiny=cf.shiny, source="auto"
                             )
                             self.catch_monitor.bind_id(entry["id"])
-                            self.on_sweep_changed()
                             label = cf.name or cf.prefix or "闪光奇波"
+                            if catch_bgr is not None:
+                                try:
+                                    rel = save_catch_image(catch_bgr, self.sweep.day, entry["id"], reg, label)
+                                    if rel:
+                                        self.sweep.update_catch(entry["id"], image=rel)
+                                except OSError:
+                                    logging.warning("保存特殊奇波截图失败", exc_info=True)
+                            self.on_sweep_changed()
+                            if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
+                                self.refresh_catch_gallery()
                             if cf.shiny and "闪" not in label:
                                 label = f"{label}（闪光）"
                             logging.info("已自动记录特殊奇波：%s (%s %.0f,%.0f)", label, reg, cx, cy)
                             self.status.set(f"已自动记录特殊奇波：{label}")
                         elif action[0] == "upgrade":
                             cid, cf = action[1], action[2]
-                            if self.sweep.update_catch(cid, name=cf.name, prefix=cf.prefix, shiny=cf.shiny):
+                            existing = next((c for c in self.sweep.catches if c.get("id") == cid), None)
+                            rel = existing.get("image", "") if existing else ""
+                            if catch_bgr is not None and existing is not None:
+                                try:
+                                    label = cf.name or cf.prefix or existing.get("name") or "闪光奇波"
+                                    rel = save_catch_image(
+                                        catch_bgr, self.sweep.day, cid, existing.get("region", self.region),
+                                        label, existing_rel=rel,
+                                    )
+                                except OSError:
+                                    logging.warning("更新特殊奇波截图失败", exc_info=True)
+                            if self.sweep.update_catch(cid, name=cf.name, prefix=cf.prefix, shiny=cf.shiny, image=rel or None):
                                 logging.info("已更新特殊奇波记录：%s (shiny=%s)", cf.name or cf.prefix, cf.shiny)
                                 self.on_sweep_changed()
+                                if self.catch_gallery is not None and self.catch_gallery.winfo_exists():
+                                    self.refresh_catch_gallery()
                 elif event == "catch_clear":
                     self.catch_monitor.reset()
                 elif event == "mount_state":

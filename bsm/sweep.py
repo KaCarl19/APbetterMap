@@ -1,13 +1,16 @@
 """扫图覆盖追踪：100 米半径覆盖掩膜、15 秒扫描间隔触发、每日凌晨 4 点刷新、奇波/首领与特殊奇波抓捕统计。"""
 from datetime import datetime, timedelta
 import math
+from pathlib import Path
+import re
 from time import perf_counter
 import uuid
 
 import cv2
 import numpy as np
 
-from .mapdata import SIZE
+from .imageio import imwrite_any
+from .mapdata import ROOT, SIZE
 from .render import METERS_PER_PIXEL
 from .store import BEIJING
 
@@ -67,6 +70,52 @@ def _mask_point(x, y):
     mx = max(0, min(MASK_SIZE - 1, round(x / MASK_SCALE)))
     my = max(0, min(MASK_SIZE - 1, round(y / MASK_SCALE)))
     return mx, my
+
+
+def _safe_stem(label):
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", str(label or "")).strip("._")
+    return cleaned[:24] or "special"
+
+
+def save_catch_image(frame_bgr, day, catch_id, region, label="", root=None, existing_rel=""):
+    """保存特殊奇波结算截图（JPEG，支持中文路径），返回相对软件根目录的路径。"""
+    if frame_bgr is None or frame_bgr.size == 0:
+        return existing_rel or ""
+    base = Path(root) if root is not None else ROOT
+    catches_root = (base / "data" / "catches").resolve()
+    target = None
+    if existing_rel:
+        cand = (base / existing_rel).resolve()
+        if cand == catches_root or catches_root in cand.parents:
+            target = cand
+    if target is None:
+        safe_day = re.sub(r"[^0-9\-]+", "", str(day or "")) or sweep_day_key()
+        safe_reg = re.sub(r"[^A-Za-z0-9_]+", "", str(region or "")) or "map"
+        stamp = _time_text().replace(":", "")
+        fname = f"{stamp}_{safe_reg}_{_safe_stem(label)}_{str(catch_id or '')[:6]}.jpg"
+        target = catches_root / safe_day / fname
+    target.parent.mkdir(parents=True, exist_ok=True)
+    imwrite_any(target, frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    return target.relative_to(base.resolve()).as_posix()
+
+
+def delete_catch_image(rel_path, root=None):
+    """安全删除位于 data/catches 内的抓捕截图。"""
+    if not rel_path:
+        return False
+    base = Path(root) if root is not None else ROOT
+    catches_root = (base / "data" / "catches").resolve()
+    try:
+        target = (base / rel_path).resolve()
+    except OSError:
+        return False
+    if catches_root not in target.parents:
+        return False
+    try:
+        target.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
 
 
 class SweepTracker:
@@ -305,7 +354,7 @@ class SweepTracker:
             self.version += 1
         return had_data
 
-    def add_catch(self, region, x, y, name="", prefix="", shiny=False, source="auto", now=None):
+    def add_catch(self, region, x, y, name="", prefix="", shiny=False, source="auto", image="", now=None):
         self.ensure_fresh_day(now)
         entry = {
             "id": uuid.uuid4().hex[:12],
@@ -317,12 +366,13 @@ class SweepTracker:
             "prefix": prefix if prefix in ("", "异色", "星彩") else "",
             "shiny": bool(shiny),
             "source": source if source in ("auto", "manual") else "auto",
+            "image": str(image or "")[:200],
         }
         self.catches.append(entry)
         self.version += 1
         return entry
 
-    def update_catch(self, catch_id, *, name=None, prefix=None, shiny=None):
+    def update_catch(self, catch_id, *, name=None, prefix=None, shiny=None, image=None):
         for entry in self.catches:
             if entry["id"] != catch_id:
                 continue
@@ -335,6 +385,9 @@ class SweepTracker:
                 changed = True
             if shiny and not entry["shiny"]:
                 entry["shiny"] = True
+                changed = True
+            if image and entry.get("image") != str(image)[:200]:
+                entry["image"] = str(image)[:200]
                 changed = True
             if changed:
                 self.version += 1
