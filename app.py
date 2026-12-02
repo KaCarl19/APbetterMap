@@ -14,6 +14,7 @@ from bsm.assets import download_all, download_bundle, missing_assets
 from bsm.capture import Capture, configure_process
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
+from bsm.kibo_catch import analyze_catch_frame
 from bsm.poi import FILES, POIIndex
 from bsm.locator import Matcher, SCALES, Tracker
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
@@ -24,6 +25,7 @@ class LiveWorker:
         self.events = SimpleQueue()
         self.selection = SimpleQueue()
         self.stop = Event()
+        self.sweep_active = Event()
         self.asset_stop = Event()
         self.asset_thread = None
         self.asset_results = SimpleQueue()
@@ -149,6 +151,8 @@ class LiveWorker:
         last_time = None
         previous_state = None
         previous_window = (None, None, None)
+        next_catch_check = 0.0
+        catch_screen_active = False
         while not self.stop.is_set():
             start = perf_counter()
             if self.assets_finished():
@@ -214,6 +218,24 @@ class LiveWorker:
                 previous_state = state
             display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
+            if self.sweep_active.is_set():
+                if frame is None and capture_state == "小地图不可见" and start >= next_catch_check:
+                    next_catch_check = start + 0.8
+                    full_frame = capture.grab_client()
+                    if full_frame is not None:
+                        catch_result = analyze_catch_frame(full_frame)
+                        if catch_result.is_catch_screen:
+                            catch_screen_active = True
+                            self.events.put(("catch_frame", catch_result))
+                        elif catch_screen_active:
+                            catch_screen_active = False
+                            self.events.put(("catch_clear", None))
+                elif frame is not None and catch_screen_active:
+                    catch_screen_active = False
+                    self.events.put(("catch_clear", None))
+            elif catch_screen_active:
+                catch_screen_active = False
+                self.events.put(("catch_clear", None))
             period = 1 if capture_state == "未找到游戏" else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
 
@@ -305,7 +327,7 @@ def main():
                             None if settings["region"] == "auto" else settings["region"])
         window = MapWindow(root, settings, worker, make_lan, hotkey)
         window.show(previous)
-        hotkey.start(window.overlay.settings["hotkey"])
+        hotkey.start(window.overlay.settings["hotkey"], {"sweep_switch": "S"})
         Thread(target=worker.run, daemon=True, name="地图定位").start()
         root.mainloop()
     except Exception:

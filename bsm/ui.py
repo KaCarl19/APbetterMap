@@ -12,10 +12,12 @@ import webbrowser
 
 from PIL import ImageTk
 
+from .autoswitch import AutoSwitcher, is_elevated_mismatch
 from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
                       suppress_startup_activation)
 from .config import save
 from .hotkey import parse_hotkey
+from .kibo_catch import CatchMonitor
 from .mapdata import REGIONS, SIZE
 from .overlay import OverlayWindow, WARNING
 from .poi import Point, direction, enabled
@@ -81,6 +83,13 @@ class MapWindow:
         self.sweep_stats = None
         self.last_sweep_list = 0
         self.sweep_list_view = None
+        self.autoswitch = AutoSwitcher(self.sweep.switch_keys, self.sweep.switch_interval)
+        self.catch_monitor = CatchMonitor()
+        self.last_located_fix = None
+        self.catch_items = []
+        self.elevated_warn_checked = 0.0
+        self.elevated_mismatch = False
+        self._sync_worker_sweep_flag()
 
         set_palette(self.store.data.get("theme", "dark"))
         self.zoom = self.store.data["zooms"]["main"].get(self.region, self.zoom)
@@ -280,7 +289,7 @@ class MapWindow:
         Pill(progress_row, self.import_progress, "⇧ 导入进度").pack(side="left", padx=6)
 
         sweep_actions = ttk.Frame(self.sweep_tab)
-        sweep_actions.pack(fill="x", pady=(0, 8))
+        sweep_actions.pack(fill="x", pady=(0, 5))
         self.sweep_toggle_btn = Pill(sweep_actions, self.toggle_sweep, "开启扫图", kind="primary")
         self.sweep_toggle_btn.pack(side="left")
         self.sweep_vis_btn = Pill(sweep_actions, self.toggle_sweep_visibility, "● 覆盖显示", compact=True)
@@ -288,17 +297,54 @@ class MapWindow:
         self.sweep_clear_btn = Pill(sweep_actions, self.clear_sweep_region, "清空本图", kind="danger", compact=True)
         self.sweep_clear_btn.pack(side="right")
 
+        sweep_mode_row = ttk.Frame(self.sweep_tab)
+        sweep_mode_row.pack(fill="x", pady=(0, 5))
+        self.sweep_mode_btn = Pill(sweep_mode_row, self.toggle_sweep_mode, "● 按扫描(15s)", compact=True)
+        self.sweep_mode_btn.pack(side="left")
+        self.sweep_cd_text = tk.StringVar(value="就绪")
+        ttk.Label(sweep_mode_row, textvariable=self.sweep_cd_text, style="Muted.TLabel").pack(side="right")
+
+        sweep_switch_row = ttk.Frame(self.sweep_tab)
+        sweep_switch_row.pack(fill="x", pady=(0, 2))
+        self.auto_switch_btn = Pill(sweep_switch_row, self.toggle_auto_switch, "○ 自动123", compact=True)
+        self.auto_switch_btn.pack(side="left")
+        Pill(sweep_switch_row, lambda: self.adjust_switch_interval(-0.5), "−", compact=True).pack(
+            side="left", padx=(6, 2))
+        self.switch_interval_text = tk.StringVar()
+        ttk.Label(sweep_switch_row, textvariable=self.switch_interval_text, style="Muted.TLabel").pack(
+            side="left", padx=2)
+        Pill(sweep_switch_row, lambda: self.adjust_switch_interval(0.5), "+", compact=True).pack(
+            side="left", padx=(2, 0))
+        self.sweep_switch_hint = tk.StringVar(value="仅游戏前台且已定位按1/2/3 · Ctrl+Alt+S 急停")
+        ttk.Label(self.sweep_tab, textvariable=self.sweep_switch_hint, style="Muted.TLabel",
+                  font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(0, 5))
+
+        catch_card = tk.Frame(self.sweep_tab, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
+        catch_card.pack(fill="x", pady=(0, 6))
+        self.catch_summary_var = tk.StringVar()
+        tk.Label(catch_card, textvariable=self.catch_summary_var, bg=C.FIELD, fg=C.TEXT, anchor="w",
+                 justify="left", font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=8, pady=(6, 4))
+        catch_btns = tk.Frame(catch_card, bg=C.FIELD)
+        catch_btns.pack(fill="x", padx=6, pady=(0, 6))
+        Pill(catch_btns, lambda: self.manual_add_catch(prefix="异色", shiny=False), "+ 异色",
+             compact=True, background=C.FIELD).pack(side="left", padx=(0, 3))
+        Pill(catch_btns, lambda: self.manual_add_catch(prefix="星彩", shiny=False), "+ 星彩",
+             compact=True, background=C.FIELD).pack(side="left", padx=(0, 3))
+        Pill(catch_btns, lambda: self.manual_add_catch(prefix="", shiny=True), "+ 闪光",
+             compact=True, background=C.FIELD).pack(side="left", padx=(0, 3))
+        Pill(catch_btns, self.undo_last_catch, "撤销", compact=True, background=C.FIELD).pack(side="right")
+
         sweep_card = tk.Frame(self.sweep_tab, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
-        sweep_card.pack(fill="x", pady=(0, 8))
+        sweep_card.pack(fill="x", pady=(0, 6))
         self.sweep_summary = tk.StringVar()
         tk.Label(sweep_card, textvariable=self.sweep_summary, bg=C.FIELD, fg=C.TEXT, anchor="w",
-                 justify="left", font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=10, pady=(8, 4))
+                 justify="left", font=("Microsoft YaHei UI", 9)).pack(fill="x", padx=8, pady=(6, 2))
         tk.Label(sweep_card, text="半径 100 米 · 瞬移自动断线 · 每日 04:00 刷新",
                  bg=C.FIELD, fg=C.MUTED, anchor="w", justify="left",
-                 font=("Microsoft YaHei UI", 8)).pack(fill="x", padx=10, pady=(0, 8))
+                 font=("Microsoft YaHei UI", 8)).pack(fill="x", padx=8, pady=(0, 6))
 
         ttk.Label(self.sweep_tab, text="未覆盖奇波与首领（点击跳转）", style="Muted.TLabel").pack(
-            anchor="w", pady=(0, 6))
+            anchor="w", pady=(0, 4))
         self.sweep_list = self.make_list(self.sweep_tab)
 
         card = tk.Frame(self.sidebar, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER)
@@ -868,11 +914,36 @@ class MapWindow:
     def update_sweep_button(self):
         self.sweep_button.update_label("◎ 扫图中" if self.sweep.enabled else "◎ 扫图", self.sweep.enabled)
 
+    def _sync_worker_sweep_flag(self):
+        flag = getattr(self.worker, "sweep_active", None)
+        if flag is not None:
+            if self.sweep.enabled:
+                flag.set()
+            else:
+                flag.clear()
+
     def refresh_sweep_ui(self, force_list=False):
         self.update_sweep_button()
         self.sweep_toggle_btn.kind = "normal" if self.sweep.enabled else "primary"
         self.sweep_toggle_btn.update_label("暂停扫图" if self.sweep.enabled else "开启扫图", self.sweep.enabled)
         self.sweep_vis_btn.update_label("● 覆盖显示" if self.sweep.visible else "○ 覆盖隐藏", self.sweep.visible)
+        scan_mode = self.sweep.mode == "scan"
+        self.sweep_mode_btn.update_label("● 按扫描(15s)" if scan_mode else "○ 连续轨迹", scan_mode)
+        self.auto_switch_btn.update_label(
+            "● 自动123" if self.sweep.auto_switch else "○ 自动123", self.sweep.auto_switch
+        )
+        self.switch_interval_text.set(f"{self.sweep.switch_interval:.1f}s")
+        self.update_sweep_cd_label()
+        if self.elevated_mismatch or self.autoswitch.send_failed:
+            self.sweep_switch_hint.set("⚠ 游戏以管理员运行，请用管理员权限启动本软件以开启自动123")
+        else:
+            self.sweep_switch_hint.set("仅游戏前台且已定位按1/2/3 · Ctrl+Alt+S 急停")
+
+        cs = self.sweep.catch_summary()
+        self.catch_summary_var.set(
+            f"今日特殊奇波：{cs['total']} 只（星彩 {cs['star']} · 异色 {cs['variant']} · 闪光 {cs['shiny']}）"
+        )
+
         st = self.get_sweep_stats()
         kc, kt = st["kibo"]
         bc, bt = st["boss"]
@@ -884,11 +955,30 @@ class MapWindow:
             f"地区首领：{bc} / {bt} ({pct(bc, bt)})\n"
             f"奇波蛋：{ec} / {et}"
         )
-        if self.sweep.enabled or self.sweep.strokes.get(self.region):
-            self.sweep_status.set(f"· 扫图 奇波 {kc}/{kt} · 首领 {bc}/{bt}")
+        if self.sweep.enabled or self.sweep.strokes.get(self.region) or cs["total"] > 0:
+            parts = [f"· 扫图 奇波 {kc}/{kt} · 首领 {bc}/{bt}"]
+            if cs["total"] > 0:
+                shiny_note = f"(闪{cs['shiny']})" if cs["shiny"] > 0 else ""
+                parts.append(f"特殊 {cs['total']}{shiny_note}")
+            if self.sweep.enabled and self.sweep.auto_switch:
+                parts.append("自动123")
+            self.sweep_status.set(" · ".join(parts))
         else:
             self.sweep_status.set("")
         self.refresh_sweep_list(force=force_list)
+
+    def update_sweep_cd_label(self, now=None):
+        if not hasattr(self, "sweep_cd_text"):
+            return
+        if not self.sweep.enabled:
+            text = "未开启"
+        elif self.sweep.mode == "continuous":
+            text = "连续记录中"
+        else:
+            rem = self.sweep.scan_remaining(now)
+            text = "就绪" if rem is None or rem <= 0.05 else f"扫描冷却 {rem:.1f}s"
+        if text != self.sweep_cd_text.get():
+            self.sweep_cd_text.set(text)
 
     def refresh_sweep_list(self, force=False):
         if self.current_tab != "sweep":
@@ -919,6 +1009,7 @@ class MapWindow:
 
     def toggle_sweep(self):
         self.sweep.set_enabled(not self.sweep.enabled)
+        self._sync_worker_sweep_flag()
         if self.sweep.enabled and self.fix and self.fix.region == self.region and self.chip.text == "已定位":
             self.sweep.record(self.fix.region, self.fix.x, self.fix.y)
         self.on_sweep_changed(force_list=True)
@@ -926,6 +1017,33 @@ class MapWindow:
     def toggle_sweep_visibility(self):
         self.sweep.set_visible(not self.sweep.visible)
         self.on_sweep_changed(force_list=False)
+
+    def toggle_sweep_mode(self):
+        next_mode = "continuous" if self.sweep.mode == "scan" else "scan"
+        self.sweep.set_mode(next_mode)
+        self.on_sweep_changed(force_list=False)
+
+    def toggle_auto_switch(self):
+        self.sweep.set_auto_switch(not self.sweep.auto_switch)
+        self.autoswitch.send_failed = False
+        self.elevated_mismatch = False
+        self.on_sweep_changed(force_list=False)
+
+    def adjust_switch_interval(self, delta):
+        if self.sweep.set_switch_interval(self.sweep.switch_interval + delta):
+            self.autoswitch.configure(interval=self.sweep.switch_interval)
+            self.on_sweep_changed(force_list=False)
+
+    def manual_add_catch(self, *, prefix="", shiny=False):
+        reg, cx, cy = self.last_located_fix or (self.region, self.center[0], self.center[1])
+        self.sweep.add_catch(reg, cx, cy, name=prefix or "闪光奇波", prefix=prefix, shiny=shiny, source="manual")
+        self.on_sweep_changed(force_list=False)
+
+    def undo_last_catch(self):
+        removed = self.sweep.undo_catch()
+        if removed is not None:
+            self.on_sweep_changed(force_list=False)
+            self.status.set("已撤销最近一条特殊奇波记录")
 
     def clear_sweep_region(self, region=None):
         target = region or self.region
@@ -936,6 +1054,8 @@ class MapWindow:
             self.refresh_sweep_ui(force_list=True)
 
     def on_sweep_changed(self, force_list=False):
+        self._sync_worker_sweep_flag()
+        self.autoswitch.configure(keys=self.sweep.switch_keys, interval=self.sweep.switch_interval)
         self.store.data["sweep"] = self.sweep.to_data()
         self.schedule_save()
         self.sweep_stats_key = None
@@ -1240,7 +1360,8 @@ class MapWindow:
         self.overlay_letter.set(letter)
         self.overlay.settings["hotkey"] = letter
         self.overlay_key_notice.set("")
-        self.hotkey.start(letter)
+        if self.hotkey is not None:
+            self.hotkey.start(letter, {"sweep_switch": "S"})
         self.overlay_changed()
 
     def toggle_topmost(self):
@@ -1251,13 +1372,18 @@ class MapWindow:
         self.schedule_save()
 
     def poll_overlay(self, now):
-        while True:
+        while self.hotkey is not None:
             try:
                 event = self.hotkey.events.get_nowait()
             except Empty:
                 break
             if event == "conflict":
                 self.overlay_key_notice.set("快捷键被其他软件占用")
+            elif event == "sweep_switch":
+                self.toggle_auto_switch()
+                self.status.set("已开启自动按 1/2/3 切人" if self.sweep.auto_switch else "已暂停自动按 1/2/3 切人")
+            elif event == "sweep_switch_conflict":
+                pass
             elif self.overlay.editing:
                 self.overlay.set_editing(False, now)
             else:
@@ -1421,10 +1547,15 @@ class MapWindow:
                 self.lan.publish_sweep(region, {
                     "enabled": self.sweep.enabled,
                     "visible": self.sweep.visible,
+                    "mode": self.sweep.mode,
+                    "auto_switch": self.sweep.auto_switch,
+                    "switch_interval": self.sweep.switch_interval,
                     "radius_m": SWEEP_RADIUS_METERS,
                     "day": self.sweep.day,
                     "strokes": self.sweep.strokes.get(region, []),
                     "stats": {"kibo": list(st["kibo"]), "boss": list(st["boss"]), "egg": list(st["egg"])},
+                    "catches": [c for c in self.sweep.catches if c.get("region") == region],
+                    "catch_summary": self.sweep.catch_summary(),
                 })
             self.lan_sweep_dirty = False
         if now - self.lan_published >= .2:
@@ -1470,6 +1601,10 @@ class MapWindow:
                 self.toggle_sweep_visibility()
             elif action == "clear":
                 self.clear_sweep_region(region)
+            elif action == "mode":
+                self.toggle_sweep_mode()
+            elif action == "auto_switch":
+                self.toggle_auto_switch()
 
     def place_assets_card(self):
         width = self.canvas.winfo_width()
@@ -1579,6 +1714,29 @@ class MapWindow:
                     self.request_draw()
                 elif event == "status":
                     self.status.set(payload)
+                elif event == "catch_frame":
+                    now_event = perf_counter()
+                    self.autoswitch.pause_for(2.5, now_event)
+                    action = self.catch_monitor.evaluate(payload, now_event)
+                    if action:
+                        if action[0] == "new":
+                            cf = action[1]
+                            reg, cx, cy = self.last_located_fix or (self.region, self.center[0], self.center[1])
+                            entry = self.sweep.add_catch(
+                                reg, cx, cy, name=cf.name, prefix=cf.prefix, shiny=cf.shiny, source="auto"
+                            )
+                            self.catch_monitor.bind_id(entry["id"])
+                            self.on_sweep_changed()
+                            label = cf.name or cf.prefix or "闪光奇波"
+                            if cf.shiny and "闪" not in label:
+                                label = f"{label}（闪光）"
+                            self.status.set(f"已自动记录特殊奇波：{label}")
+                        elif action[0] == "upgrade":
+                            cid, cf = action[1], action[2]
+                            if self.sweep.update_catch(cid, name=cf.name, prefix=cf.prefix, shiny=cf.shiny):
+                                self.on_sweep_changed()
+                elif event == "catch_clear":
+                    self.catch_monitor.reset()
                 elif event == "frame":
                     generation, fix, state, elapsed, fps, heading = payload
                     if generation != self.generation:
@@ -1596,6 +1754,8 @@ class MapWindow:
                             self.zoom = self.preview_zoom
                             self.preview_zoom = None
                         if state == "已定位":
+                            self.last_located_fix = (fix.region, fix.x, fix.y)
+                            self.catch_monitor.reset()
                             if not self.trail or self.trail[-1] != (fix.x, fix.y):
                                 self.trail.append((fix.x, fix.y))
                                 self.request_draw()
@@ -1629,6 +1789,24 @@ class MapWindow:
                 self.sweep_day_checked = now
                 if self.sweep.ensure_fresh_day():
                     self.on_sweep_changed(force_list=True)
+            game_hwnd = self.overlay_snapshot[0]
+            game_fg = bool(game_hwnd and foreground() == game_hwnd)
+            located_now = bool(self.fix is not None and self.chip.text == "已定位")
+            auto_pressed, manual_pressed = self.autoswitch.step(
+                now, active=(self.sweep.enabled and self.sweep.auto_switch),
+                game_foreground=game_fg, located=located_now,
+            )
+            if located_now and (auto_pressed or manual_pressed):
+                if self.sweep.record(self.fix.region, self.fix.x, self.fix.y, mono=now, scan_triggered=True):
+                    self.on_sweep_changed()
+            if self.sweep.enabled and self.sweep.auto_switch and game_fg and now - self.elevated_warn_checked >= 5.0:
+                self.elevated_warn_checked = now
+                mismatch = is_elevated_mismatch(game_hwnd)
+                if mismatch != self.elevated_mismatch:
+                    self.elevated_mismatch = mismatch
+                    self.refresh_sweep_ui()
+            if self.current_tab == "sweep":
+                self.update_sweep_cd_label(now)
             self.poll_overlay(now)
             self.poll_lan(now)
             self.poll_update()
@@ -1720,6 +1898,7 @@ class MapWindow:
             c.tag_raise(self.tooltip)
 
         self.draw_trail(screen)
+        self.draw_catches(screen)
         if self.fix and self.fix.region == self.region:
             x, y = screen(self.fix.x, self.fix.y)
             step = None if self.heading is None else round(self.heading/5) % 72
@@ -1748,6 +1927,27 @@ class MapWindow:
                 shade = TRAIL_COLORS[min(len(TRAIL_COLORS)-1, (i+1)*len(TRAIL_COLORS)//max(1, segments))]
                 c.coords(item, *points[i], *points[i+1])
                 c.itemconfigure(item, fill=shade, state="normal")
+            else:
+                c.itemconfigure(item, state="hidden")
+
+    def draw_catches(self, screen):
+        """在地图上以菱形标记今日已抓捕的特殊奇波位置。"""
+        c = self.canvas
+        entries = [entry for entry in self.sweep.catches
+                   if self.sweep.visible and entry.get("region") == self.region]
+        while len(self.catch_items) < len(entries):
+            item = c.create_polygon(0, 0, 0, 0, 0, 0, 0, 0, width=2, state="hidden")
+            c.tag_lower(item, self.ring)
+            self.catch_items.append(item)
+        for i, item in enumerate(self.catch_items):
+            if i < len(entries):
+                entry = entries[i]
+                x, y = screen(entry["x"], entry["y"])
+                r = 6
+                c.coords(item, x, y - r, x + r, y, x, y + r, x - r, y)
+                fill = "#FFD56B" if entry.get("shiny") else "#5BE3C2"
+                outline = "#FFF7D6" if C.name == "dark" else "#1D2533"
+                c.itemconfigure(item, fill=fill, outline=outline, state="normal")
             else:
                 c.itemconfigure(item, state="hidden")
 

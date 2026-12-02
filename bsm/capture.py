@@ -182,6 +182,16 @@ class Capture:
     def _grab(self, roi):
         return np.asarray(self.screen.grab(roi))[:, :, :3].copy()
 
+    def grab_client(self):
+        """在游戏窗口处于前台时截取完整客户区画面（供抓捕结算识别）。"""
+        if not self.hwnd or foreground() != self.hwnd:
+            return None
+        client = window_client(self.hwnd)
+        if client is None:
+            return None
+        left, top, width, height = client
+        return self._grab(dict(left=left, top=top, width=width, height=height))
+
     def _calibrate(self, left, top, width, height, size):
         sw, sh = search_size(width, height)
         if min(sw, sh) < 20:

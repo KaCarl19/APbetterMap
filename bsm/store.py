@@ -33,7 +33,17 @@ def overlay_defaults():
 
 
 def sweep_defaults():
-    return {"enabled": False, "visible": True, "day": "", "strokes": {}}
+    return {
+        "enabled": False,
+        "visible": True,
+        "mode": "scan",
+        "auto_switch": False,
+        "switch_interval": 2.8,
+        "switch_keys": ["1", "2", "3"],
+        "day": "",
+        "strokes": {},
+        "catches": [],
+    }
 
 
 def defaults():
@@ -77,9 +87,22 @@ def _clean_sweep(raw):
     result = sweep_defaults()
     if not isinstance(raw, dict):
         return result
-    for key in ("enabled", "visible"):
+    for key in ("enabled", "visible", "auto_switch"):
         if isinstance(raw.get(key), bool):
             result[key] = raw[key]
+    if raw.get("mode") in ("scan", "continuous"):
+        result["mode"] = raw["mode"]
+    interval = raw.get("switch_interval")
+    if _number(interval):
+        result["switch_interval"] = round(min(15.0, max(1.0, float(interval))), 1)
+    keys = raw.get("switch_keys")
+    if isinstance(keys, list):
+        kept_keys = []
+        for k in keys:
+            if isinstance(k, str) and k in ("1", "2", "3", "4") and k not in kept_keys:
+                kept_keys.append(k)
+        if kept_keys:
+            result["switch_keys"] = kept_keys
     day = raw.get("day")
     if isinstance(day, str) and (_DAY_PATTERN.fullmatch(day) or day == ""):
         result["day"] = day
@@ -111,6 +134,36 @@ def _clean_sweep(raw):
             if kept_strokes:
                 cleaned[region] = kept_strokes
         result["strokes"] = cleaned
+    catches = raw.get("catches")
+    if isinstance(catches, list):
+        kept_catches = []
+        for entry in catches[:200]:
+            if not isinstance(entry, dict):
+                continue
+            cid = entry.get("id")
+            ctime = entry.get("time")
+            region = entry.get("region")
+            x, y = entry.get("x"), entry.get("y")
+            name = entry.get("name", "")
+            prefix = entry.get("prefix", "")
+            shiny = entry.get("shiny", False)
+            source = entry.get("source", "auto")
+            if (isinstance(cid, str) and cid and isinstance(ctime, str)
+                    and isinstance(region, str) and _number(x) and _number(y)
+                    and isinstance(name, str) and prefix in ("", "异色", "星彩")
+                    and isinstance(shiny, bool) and source in ("auto", "manual")):
+                kept_catches.append({
+                    "id": cid[:32],
+                    "time": ctime[:16],
+                    "region": region,
+                    "x": round(min(float(SIZE), max(0.0, float(x))), 1),
+                    "y": round(min(float(SIZE), max(0.0, float(y))), 1),
+                    "name": name[:40],
+                    "prefix": prefix,
+                    "shiny": shiny,
+                    "source": source,
+                })
+        result["catches"] = kept_catches
     return result
 
 

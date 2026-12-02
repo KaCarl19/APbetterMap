@@ -15,7 +15,7 @@ from bsm.lan import LanServer
 from bsm.poi import POIIndex, Point
 from bsm.render import METERS_PER_PIXEL, viewport_image
 from bsm.store import BEIJING, UserStore, sanitize, sweep_defaults
-from bsm.sweep import SWEEP_RADIUS_METERS, SweepTracker, radius_px, sweep_day_key
+from bsm.sweep import SCAN_INTERVAL_SECONDS, SWEEP_RADIUS_METERS, SweepTracker, radius_px, sweep_day_key
 import bsm.ui as ui
 
 
@@ -34,25 +34,34 @@ class SweepDayTests(unittest.TestCase):
     def test_ensure_fresh_day_and_from_data_clear_previous_day(self):
         day1 = datetime(2026, 12, 2, 3, 50, 0, tzinfo=BEIJING)
         day2 = datetime(2026, 12, 2, 4, 5, 0, tzinfo=BEIJING)
-        tracker = SweepTracker(enabled=True, visible=False, day=sweep_day_key(day1))
+        tracker = SweepTracker(enabled=True, visible=False, mode="continuous", day=sweep_day_key(day1))
         self.assertTrue(tracker.record("xysg", 1000, 1000, now=day1))
+        tracker.add_catch("xysg", 1000, 1000, name="异色小夜蝠", prefix="异色", shiny=True, now=day1)
         self.assertTrue(tracker.is_covered("xysg", 1000, 1000))
+        self.assertEqual(len(tracker.catches), 1)
 
         self.assertFalse(tracker.ensure_fresh_day(now=day1 + timedelta(minutes=5)))
         self.assertTrue(tracker.ensure_fresh_day(now=day2))
         self.assertEqual(tracker.day, "2026-12-02")
         self.assertEqual(tracker.strokes, {})
+        self.assertEqual(tracker.catches, [])
         self.assertFalse(tracker.is_covered("xysg", 1000, 1000))
         self.assertTrue(tracker.enabled)
         self.assertFalse(tracker.visible)
 
         reloaded = SweepTracker.from_data({
-            "enabled": True, "visible": True, "day": "2026-12-01",
+            "enabled": True, "visible": True, "mode": "scan", "auto_switch": True,
+            "switch_interval": 3.5, "day": "2026-12-01",
             "strokes": {"xysg": [[[1000, 1000]]]},
+            "catches": [{"id": "c1", "time": "03:50:00", "region": "xysg", "x": 1000, "y": 1000,
+                         "name": "星彩", "prefix": "星彩", "shiny": False, "source": "auto"}],
         }, now=day2)
         self.assertEqual(reloaded.day, "2026-12-02")
         self.assertEqual(reloaded.strokes, {})
+        self.assertEqual(reloaded.catches, [])
         self.assertTrue(reloaded.enabled)
+        self.assertTrue(reloaded.auto_switch)
+        self.assertEqual(reloaded.switch_interval, 3.5)
 
 
 class SweepRecordingTests(unittest.TestCase):
@@ -62,7 +71,7 @@ class SweepRecordingTests(unittest.TestCase):
 
     def test_recording_min_step_capsule_and_teleport_break(self):
         now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
-        tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
+        tracker = SweepTracker(enabled=True, mode="continuous", day=sweep_day_key(now))
         px_per_m = 1.0 / METERS_PER_PIXEL["xysg"]
 
         self.assertTrue(tracker.record("xysg", 1000, 1000, now=now))
@@ -86,6 +95,41 @@ class SweepRecordingTests(unittest.TestCase):
         tracker.break_stroke()
         self.assertTrue(tracker.record("xysg", 1000 + 550 * px_per_m, 1000, now=now))
         self.assertEqual(len(tracker.strokes["xysg"]), 3)
+
+    def test_scan_mode_cooldown_and_manual_trigger(self):
+        now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
+        tracker = SweepTracker(enabled=True, mode="scan", day=sweep_day_key(now))
+        px_per_m = 1.0 / METERS_PER_PIXEL["xysg"]
+
+        # First fix stamps a circle immediately.
+        self.assertTrue(tracker.record("xysg", 1000, 1000, now=now, mono=10.0))
+        self.assertAlmostEqual(tracker.scan_remaining(12.0), SCAN_INTERVAL_SECONDS - 2.0)
+
+        # Walking 250m within 15s without切人 does NOT stamp intermediate coverage.
+        mid_x = 1000 + 250 * px_per_m
+        self.assertFalse(tracker.record("xysg", mid_x, 1000, now=now, mono=15.0))
+        self.assertFalse(tracker.is_covered("xysg", mid_x, 1000))
+
+        # Triggering 1/2/3 stamps immediately and resets cooldown.
+        far_x = 1000 + 500 * px_per_m
+        self.assertTrue(tracker.record("xysg", far_x, 1000, now=now, mono=16.0, scan_triggered=True))
+        self.assertTrue(tracker.is_covered("xysg", far_x, 1000))
+        self.assertFalse(tracker.is_covered("xysg", mid_x, 1000))
+
+        # Waiting >= 15s stamps automatically on next fix.
+        after_x = 1000 + 750 * px_per_m
+        self.assertTrue(tracker.record("xysg", after_x, 1000, now=now, mono=31.0))
+        self.assertTrue(tracker.is_covered("xysg", after_x, 1000))
+
+    def test_catches_add_upgrade_undo_and_summary(self):
+        now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
+        tracker = SweepTracker(enabled=True, day=sweep_day_key(now))
+        c1 = tracker.add_catch("xysg", 1000, 1000, name="异色小夜蝠", prefix="异色", shiny=False, now=now)
+        self.assertTrue(tracker.update_catch(c1["id"], shiny=True))
+        tracker.add_catch("fls", 2000, 2000, name="星彩咕噜球", prefix="星彩", shiny=False, now=now)
+        self.assertEqual(tracker.catch_summary(), {"total": 2, "shiny": 1, "star": 1, "variant": 1})
+        tracker.undo_catch()
+        self.assertEqual(tracker.catch_summary(), {"total": 1, "shiny": 1, "star": 0, "variant": 1})
 
     def test_stats_counts_and_uncovered_sorting(self):
         now = datetime(2026, 12, 2, 10, 0, 0, tzinfo=BEIJING)
@@ -259,6 +303,18 @@ class SweepUITests(unittest.TestCase):
 
                 window.toggle_sweep_visibility()
                 self.assertFalse(window.sweep.visible)
+                window.toggle_sweep_mode()
+                self.assertEqual(window.sweep.mode, "continuous")
+                window.toggle_auto_switch()
+                self.assertTrue(window.sweep.auto_switch)
+                window.adjust_switch_interval(0.5)
+                self.assertEqual(window.sweep.switch_interval, 3.3)
+                window.manual_add_catch(prefix="异色", shiny=True)
+                self.assertIn("今日特殊奇波：1 只", window.catch_summary_var.get())
+                self.assertNotIn("/ 15", window.catch_summary_var.get())
+                self.assertNotIn("/ 9", window.catch_summary_var.get())
+                window.undo_last_catch()
+                self.assertIn("今日特殊奇波：0 只", window.catch_summary_var.get())
                 window.toggle_theme()
                 window.clear_sweep_region()
                 self.assertEqual(window.sweep.strokes, {})

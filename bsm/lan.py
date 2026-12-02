@@ -263,17 +263,22 @@ class LanServer:
         snapshot = {
             "enabled": bool(payload.get("enabled", False)),
             "visible": bool(payload.get("visible", True)),
+            "mode": str(payload.get("mode", "scan")),
+            "auto_switch": bool(payload.get("auto_switch", False)),
+            "switch_interval": float(payload.get("switch_interval", 2.8)),
             "radius_m": float(payload.get("radius_m", 100.0)),
             "day": str(payload.get("day", "")),
             "strokes": [[list(pt) for pt in stroke] for stroke in payload.get("strokes", ()) if stroke],
             "stats": dict(payload.get("stats", {})),
+            "catches": [dict(c) for c in payload.get("catches", ())],
+            "catch_summary": dict(payload.get("catch_summary", {})),
         }
         with self.lock:
             self.sweep_data[region] = snapshot
             self.sweep_version += 1
 
     def enqueue_sweep_action(self, region, action, stopped):
-        if region not in REGIONS or action not in ("toggle", "visibility", "clear"):
+        if region not in REGIONS or action not in ("toggle", "visibility", "clear", "mode", "auto_switch"):
             return 400
         with self.lock:
             if self._sweep_pending >= 128 or stopped.is_set():
@@ -401,8 +406,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with self.lan.lock:
                 data = dict(self.lan.sweep_data.get(region, {
-                    "enabled": False, "visible": True, "radius_m": 100.0,
+                    "enabled": False, "visible": True, "mode": "scan",
+                    "auto_switch": False, "switch_interval": 2.8, "radius_m": 100.0,
                     "day": "", "strokes": [], "stats": {"kibo": [0, 0], "boss": [0, 0], "egg": [0, 0]},
+                    "catches": [], "catch_summary": {"total": 0, "shiny": 0, "star": 0, "variant": 0},
                 }))
                 version = self.lan.sweep_version
             data["version"] = version

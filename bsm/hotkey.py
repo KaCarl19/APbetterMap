@@ -25,13 +25,18 @@ class GlobalHotkey:
         self.thread = self.thread_id = None
         self.stopping = False
 
-    def start(self, letter):
+    def start(self, letter, extra=None):
         self.stop()
         self.stopping = False
-        self.thread = Thread(target=self.run, args=(ord(letter),), daemon=True, name="悬浮窗快捷键")
+        bindings = [(1, ord(letter), "toggle", "conflict")]
+        if extra:
+            for idx, (event_name, extra_letter) in enumerate(extra.items(), start=2):
+                if extra_letter and extra_letter != letter:
+                    bindings.append((idx, ord(extra_letter), event_name, f"{event_name}_conflict"))
+        self.thread = Thread(target=self.run, args=(bindings,), daemon=True, name="悬浮窗快捷键")
         self.thread.start()
 
-    def run(self, vk):
+    def run(self, bindings):
         bind, user = capture.bind, capture.user
         peek = bind(user, "PeekMessageW", w.BOOL, c.POINTER(w.MSG), w.HWND, w.UINT, w.UINT, w.UINT)
         receive = bind(user, "GetMessageW", w.BOOL, c.POINTER(w.MSG), w.HWND, w.UINT, w.UINT)
@@ -43,16 +48,22 @@ class GlobalHotkey:
             if self.stopping:
                 return
             self.thread_id = capture.thread_id()
+        registered = {}
         try:
-            if not register(None, 1, MODIFIERS, vk):
-                self.events.put("conflict")
+            for hid, vk, event_name, conflict_name in bindings:
+                if register(None, hid, MODIFIERS, vk):
+                    registered[hid] = event_name
+                else:
+                    self.events.put(conflict_name)
+            if not registered:
                 return
             try:
                 while receive(c.byref(msg), None, 0, 0) > 0:
-                    if msg.message == WM_HOTKEY and msg.wParam == 1:
-                        self.events.put("toggle")
+                    if msg.message == WM_HOTKEY and msg.wParam in registered:
+                        self.events.put(registered[msg.wParam])
             finally:
-                unregister(None, 1)
+                for hid in registered:
+                    unregister(None, hid)
         finally:
             with self.lock:
                 self.thread_id = None

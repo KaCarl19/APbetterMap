@@ -99,8 +99,9 @@ let state = {}, player = null, following = true, firstFix = true, needsDraw = tr
 let pois = [], categories = {}, selected = null, hits = [], tileLoads = 0, neededTiles = [];
 let moving = false, tap = null, pendingAction = null;
 let stream, retry = 500, poiRequest = 0, poiVersion = -1;
-let sweep = {enabled:false, visible:true, radius_m:100, day:"", strokes:[],
-  stats:{kibo:[0,0], boss:[0,0], egg:[0,0]}};
+let sweep = {enabled:false, visible:true, mode:"scan", auto_switch:false, switch_interval:2.8,
+  radius_m:100, day:"", strokes:[], stats:{kibo:[0,0], boss:[0,0], egg:[0,0]},
+  catches:[], catch_summary:{total:0, shiny:0, star:0, variant:0}};
 let sweepRequest = 0, sweepVersion = -1;
 const sweepCanvas = document.createElement("canvas"), sweepCtx = sweepCanvas.getContext("2d");
 
@@ -240,8 +241,11 @@ function updateSweepUI() {
   $("sweepVis").textContent = sweep.visible ? "显隐" : "已隐";
   const st = sweep.stats || {}, kc = st.kibo?.[0] || 0, kt = st.kibo?.[1] || 0;
   const bc = st.boss?.[0] || 0, bt = st.boss?.[1] || 0;
-  $("sweepStats").textContent = "奇波 " + kc + "/" + kt + " · 首领 " + bc + "/" + bt;
-  $("sweepBar").hidden = !sweep.enabled && !(sweep.strokes && sweep.strokes.length);
+  const cs = sweep.catch_summary || {}, ct = cs.total || 0, sh = cs.shiny || 0;
+  const catchTxt = ct > 0 ? (" · 特殊 " + ct + (sh > 0 ? "(闪" + sh + ")" : "")) : "";
+  const modeTxt = sweep.mode === "continuous" ? "轨迹" : "扫描";
+  $("sweepStats").textContent = modeTxt + " · 奇波 " + kc + "/" + kt + " · 首领 " + bc + "/" + bt + catchTxt;
+  $("sweepBar").hidden = !sweep.enabled && !(sweep.strokes && sweep.strokes.length) && ct === 0;
 }
 async function loadSweep() {
   const region = state.region;
