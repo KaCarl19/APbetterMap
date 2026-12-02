@@ -1,13 +1,16 @@
 """地图坐标与缓存。"""
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from itertools import batched
 import json
+import os
 from pathlib import Path
-import time
+import sys
 
 import cv2
 import numpy as np
 
-import sys
+from .imageio import atomic_write, imread_any as read_image, imwrite_any
 
 # 可写数据目录：源码运行时是项目根目录；打包成 exe 后是 exe 所在目录（设置、缓存、用户数据都放这里）。
 ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
@@ -29,10 +32,6 @@ def tile_pixel(x, y, px=0, py=0):
     return ((x + 16) * 256 + px, (y + 16) * 256 + py)
 
 
-def read_image(path, mode=cv2.IMREAD_COLOR):
-    return cv2.imread(str(path), mode)
-
-
 @lru_cache(maxsize=64)
 def read_tile(path):
     image = read_image(path) if path.is_file() else None
@@ -40,14 +39,27 @@ def read_tile(path):
 
 
 def tile_paths(root, region):
+    return [(x, y, path) for x, y, path, _ in _tile_entries(root, region)]
+
+
+def _tile_entries(root, region):
+    directory = root / "tiles" / region
     result = []
-    for path in sorted((root / "tiles" / region).glob("*.png")):
-        try:
-            x, y = map(int, path.stem.split("_"))
-        except ValueError:
-            continue
-        if -16 <= x < 16 and -16 <= y < 16:
-            result.append((x, y, path))
+    try:
+        entries = os.scandir(directory)
+    except FileNotFoundError:
+        return result
+    with entries:
+        for entry in sorted(entries, key=lambda entry: entry.name):
+            path = directory / entry.name
+            if path.suffix.lower() != ".png" or not entry.is_file():
+                continue
+            try:
+                x, y = map(int, path.stem.split("_"))
+            except ValueError:
+                continue
+            if -16 <= x < 16 and -16 <= y < 16:
+                result.append((x, y, path, entry.stat()))
     return result
 
 
@@ -56,9 +68,11 @@ def cache_paths(cache, region, factor):
     return cache / f"{stem}.png", cache / f"{stem}_mask.png"
 
 
-def ensure_native_tiles(root=ROOT / "maps"):
+def ensure_native_tiles(root=ROOT / "maps", regions=None):
     """把整图区域切成 256 像素瓦片（maps/tiles/<区域>/x_y.png），已切好且比原图新就跳过。"""
     for region, (name, size, offset) in NATIVE.items():
+        if regions is not None and region not in regions:
+            continue
         source = root / "native" / name
         if not source.is_file():
             continue
@@ -69,9 +83,11 @@ def ensure_native_tiles(root=ROOT / "maps"):
         mtime = source.stat().st_mtime_ns
         if all(n.is_file() and n.stat().st_mtime_ns >= mtime for n in names):
             continue
-        image = cv2.imread(str(source), cv2.IMREAD_UNCHANGED)
+        image = read_image(source, cv2.IMREAD_UNCHANGED)
         if image is None or image.shape[0] != size or image.shape[1] != size:
-            continue
+            raise OSError(f"无法解码原始地图或尺寸不符：{source}")
+        if image.ndim == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
         if image.ndim == 3 and image.shape[2] == 4:  # 透明处铺深色底
             alpha = image[:, :, 3:4].astype(np.float32) / 255
             image = (image[:, :, :3] * alpha + 24 * (1 - alpha)).astype(np.uint8)
@@ -79,7 +95,8 @@ def ensure_native_tiles(root=ROOT / "maps"):
         for j in range(count):
             for i in range(count):
                 tile = image[j * 256:(j + 1) * 256, i * 256:(i + 1) * 256]
-                cv2.imwrite(str(target / f"{first + i}_{first + j}.png"), tile)
+                imwrite_any(target / f"{first + i}_{first + j}.png", tile)
+        read_tile.cache_clear()
 
 
 def _drop_full_resolution(cache, region):
@@ -88,51 +105,55 @@ def _drop_full_resolution(cache, region):
         path.unlink(missing_ok=True)
 
 
-def build_maps(root=ROOT / "maps", status=None):
-    ensure_native_tiles(root)
+def build_maps(root=ROOT / "maps", status=None, regions=None):
+    regions = tuple(regions or REGIONS)
+    ensure_native_tiles(root, regions)
     cache = root / "cache"
-    cache.mkdir(parents=True, exist_ok=True)
     available = []
-    for region in REGIONS:
-        tiles = tile_paths(root, region)
+    for region in regions:
+        tiles = _tile_entries(root, region)
         if not tiles:
             continue
-        signature = [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for _, _, p in tiles]
+        signature = json.dumps([(p.name, st.st_size, st.st_mtime_ns) for _, _, p, st in tiles]).encode("utf-8")
         stamp = cache / f"{region}.json"
-        if (stamp.exists() and stamp.read_text(encoding="utf-8") == json.dumps(signature)
+        if (stamp.is_file() and stamp.read_bytes() == signature
                 and all(p.is_file() for d in LEVELS for p in cache_paths(cache, region, d))):
             _drop_full_resolution(cache, region)
             available.append(region)
             continue
         if status:
             status("正在生成地图缓存")
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise OSError(f"无法创建地图缓存目录 {cache}（{error}）") from error
+        stamp.unlink(missing_ok=True)
         canvas = np.zeros((SIZE, SIZE, 3), np.uint8)
         coverage = np.zeros((SIZE, SIZE), np.uint8)
         complete = True
-        for x, y, path in tiles:
-            tile = read_image(path)
-            if tile is None or tile.shape != (256, 256, 3):
-                complete = False
-                continue
-            left, top = tile_pixel(x, y)
-            canvas[top:top+256, left:left+256] = tile
-            coverage[top:top+256, left:left+256] = 255
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for batch in batched(tiles, 64):
+                images = pool.map(read_image, (path for _, _, path, _ in batch))
+                for (x, y, _, _), tile in zip(batch, images):
+                    if tile is None or tile.shape != (256, 256, 3):
+                        complete = False
+                        continue
+                    left, top = tile_pixel(x, y)
+                    canvas[top:top+256, left:left+256] = tile
+                    coverage[top:top+256, left:left+256] = 255
         if not cv2.countNonZero(coverage):
-            del canvas, coverage
-            continue
+            raise OSError(f"{REGIONS.get(region, region)}的 {len(tiles)} 张瓦片均无法解码（{root / 'tiles' / region}）")
         for factor in LEVELS:
             for array, path in zip((canvas, coverage), cache_paths(cache, region, factor)):
                 level = cv2.resize(array, (SIZE // factor, SIZE // factor), interpolation=cv2.INTER_AREA)
-                temporary = path.with_name(f"{path.stem}.{time.time_ns()}.tmp.png")
-                if not cv2.imwrite(str(temporary), level, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
-                    raise OSError(f"无法写入地图缓存 {path}")
-                temporary.replace(path)
+                try:
+                    imwrite_any(path, level, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                except OSError as error:
+                    raise OSError(f"无法写入地图缓存 {path}（{error}）") from error
         del canvas, coverage, array, level
         _drop_full_resolution(cache, region)
         if complete:
-            temporary = stamp.with_name(f"{stamp.stem}.{time.time_ns()}.tmp")
-            temporary.write_text(json.dumps(signature), encoding="utf-8")
-            temporary.replace(stamp)
+            atomic_write(stamp, signature)
         available.append(region)
     return available
 
@@ -147,9 +168,11 @@ class MapData:
         for factor in LEVELS:
             image, mask = cache_paths(cache, region, factor)
             bgr = read_image(image)
+            if bgr is None:
+                raise OSError(f"无法解码地图缓存：{image}")
             coverage = read_image(mask, cv2.IMREAD_GRAYSCALE)
-            if bgr is None or coverage is None:
-                raise OSError(f"无法读取地图缓存 {region}")
+            if coverage is None:
+                raise OSError(f"无法解码地图遮罩缓存：{mask}")
             self.display[factor] = bgr
             x, y, w, h = cv2.boundingRect(coverage)
             self.levels[factor] = (bgr[y:y+h, x:x+w], coverage[y:y+h, x:x+w], x, y)

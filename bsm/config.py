@@ -9,7 +9,7 @@ from threading import Lock
 
 from .mapdata import REGIONS, ROOT
 
-DEFAULTS = {"geometry": "840x650-30+80", "zoom": 1.0, "hz": 5, "region": "auto"}
+DEFAULTS = {"geometry": "840x650-30+80", "zoom": 1.0, "hz": 5, "region": "auto", "last_region": "xysg"}
 PATH = ROOT / "config.json"
 _SAVE_LOCK = Lock()
 
@@ -18,6 +18,8 @@ def load():
     try:
         settings = json.loads(PATH.read_text(encoding="utf-8-sig"))
         settings = {**DEFAULTS, **settings}
+        if settings.get("last_region") not in REGIONS:
+            settings["last_region"] = DEFAULTS["last_region"]
         if settings["region"] != "auto" and settings["region"] not in REGIONS:
             settings["region"] = DEFAULTS["region"]
         if not isinstance(settings["geometry"], str):

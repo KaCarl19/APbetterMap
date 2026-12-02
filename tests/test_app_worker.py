@@ -22,8 +22,12 @@ class WorkerTests(unittest.TestCase):
               patch.object(app, "Matcher") as matcher,
               patch.object(app, "Capture")):
             worker.run()
-        self.assertEqual(list(worker.drain()),
-                         [("maps", {"xysg": data.return_value}), ("assets_missing", summary)])
+        events = list(worker.drain())
+        relevant = [event for event in events if event[0] in ("maps", "assets_missing")]
+        self.assertEqual(relevant, [("maps", {"xysg": data.return_value}), ("assets_missing", summary)])
+        loading = [payload for kind, payload in events if kind == "loading"]
+        self.assertTrue(loading and loading[0].startswith(("正在读取地图", "正在生成地图缓存")))
+        self.assertIsNone(loading[-1])  # 加载结束时收起加载卡片
         matcher.assert_called_once_with({"xysg": data.return_value})
         worker.track.assert_called_once()
 

@@ -1,5 +1,6 @@
 """Player-centered Windows overlay and physical-pixel placement."""
 import ctypes as c
+import math
 from ctypes import wintypes as w
 import logging
 from time import perf_counter
@@ -15,6 +16,24 @@ from .theme import C
 TRANSPARENT, TOPMOST, TOOLWINDOW, LAYERED, NOACTIVATE = 0x20, 0x8, 0x80, 0x80000, 0x08000000
 NO_ACTIVATE_POS = 0x0010 | 0x0200  # SWP_NOACTIVATE | SWP_NOOWNERZORDER
 WARNING = "悬浮窗挡住了游戏小地图，请挪开或开启「对截屏隐身」"
+
+
+def draw_lines(image, strokes, center, zoom, width, height):
+    """把玩家画的线画进悬浮窗底图：深色描边 + 彩色主线 + 末端箭头。"""
+    from PIL import ImageDraw
+    draw = ImageDraw.Draw(image)
+    for stroke in strokes:
+        pts = [screen_point(x, y, center, zoom, width, height) for x, y in stroke["points"]]
+        if len(pts) < 2:
+            continue
+        draw.line(pts, fill="#10151F", width=6, joint="curve")
+        draw.line(pts, fill=stroke["color"], width=3, joint="curve")
+        (x1, y1), (x2, y2) = pts[-2], pts[-1]
+        angle = math.atan2(y2 - y1, x2 - x1)
+        head = [(x2 + 9 * math.cos(angle), y2 + 9 * math.sin(angle)),
+                (x2 + 7 * math.cos(angle + 2.4), y2 + 7 * math.sin(angle + 2.4)),
+                (x2 + 7 * math.cos(angle - 2.4), y2 + 7 * math.sin(angle - 2.4))]
+        draw.polygon(head, fill=stroke["color"], outline="#10151F")
 
 
 def overlay_style(style, editing):
@@ -55,6 +74,7 @@ class OverlayWindow:
         self.master, self.settings, self.changed = master, settings, changed
         self.editing = self.shown = False
         self.preview = False  # 主窗口里打开了悬浮窗设置卡片：显示出来方便边看边调
+        self.lines = lambda region: ()  # 玩家画的线（由主窗口提供）
         self.hwnd = self.window = self.rect = self.client = self.drag = None
         self.failed = False
         self.overlap = self.affinity_error = False
@@ -321,6 +341,7 @@ class OverlayWindow:
                                       sweep_mask=sweep_mask, theme_name=C.name)
                 if crop:
                     self.base.paste(crop[0], crop[1:])
+                draw_lines(self.base, self.lines(region), center, zoom, width, height)
                 points, done = pins(region, center, zoom, width, height)
                 for p in points:
                     x, y = screen_point(p.x, p.y, center, zoom, width, height)
