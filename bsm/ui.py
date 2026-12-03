@@ -102,6 +102,9 @@ class MapWindow:
         self.store = UserStore()
         self.sweep = SweepTracker.from_data(self.store.data["sweep"])
         self.minimap_kibo_tracker = MinimapKiboTracker()
+        for c in self.sweep.today_catches():
+            self.minimap_kibo_tracker.mark_caught(c.get("region"), c.get("x", 0), c.get("y", 0),
+                                                  self.sweep.special_spots)
         self.special_spot_items = {}
         self._special_kibo_photo = None
         self.catch_root = self.store.path.parent.parent
@@ -641,6 +644,7 @@ class MapWindow:
     def manual_catch(self, prefix, shiny):
         x, y = (self.fix.x, self.fix.y) if self.fix else self.center
         self.sweep.add_catch(self.region, x, y, prefix=prefix, shiny=shiny, source="manual")
+        self.minimap_kibo_tracker.mark_caught(self.region, x, y, self.sweep.special_spots)
         self.sweep_changed()
         self.refresh_catch_viewer()
 
@@ -657,6 +661,7 @@ class MapWindow:
         if action == "new":
             entry = self.sweep.add_catch(fix.region, fix.x, fix.y, result.name, result.prefix,
                                          result.shiny, catch_id=catch_id)
+            self.minimap_kibo_tracker.mark_caught(fix.region, fix.x, fix.y, self.sweep.special_spots)
         else:
             entry = next((entry for entry in self.sweep.today_catches() if entry["id"] == catch_id), None)
             if entry is None:
@@ -2742,7 +2747,7 @@ class MapWindow:
                             if added_count:
                                 self.status.set(f"已标记小地图特殊奇波（+{added_count}）")
                 elif event == "minimap_kibo_clear":
-                    self.minimap_kibo_tracker.reset()
+                    self.minimap_kibo_tracker.pause()
                 elif event == "auto_done":
                     self.mark_auto_done(*payload)
                 elif event == "frame":

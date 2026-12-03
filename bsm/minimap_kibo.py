@@ -25,13 +25,17 @@ STAR_RATIO_MIN = 0.35
 NMS_MIN_DIST_PX = 18.0
 
 CONFIRM_HITS = 2
-MAX_MISS_SECONDS = 2.0
+MAX_MISS_SECONDS = 4.5
 TRACK_MATCH_DIST_PX = 34.0
 TRACK_RIM_ANGLE_RAD = math.radians(22.0)
+WORLD_MATCH_METERS = 22.0
+LIVE_REFINE_MOVE_METERS = 8.0
 TELEPORT_RESET_METERS = 250.0
 
 DEDUP_EXACT_METERS = 22.0
-DEDUP_UPGRADE_METERS = 55.0
+DEDUP_ROAM_METERS = 40.0
+DEDUP_UPGRADE_METERS = 60.0
+CAUGHT_SPOT_MATCH_METERS = 55.0
 DEDUP_RIM_POS_METERS = 40.0
 DEDUP_RAY_MIN_METERS = 45.0
 DEDUP_RAY_MAX_METERS = 135.0
@@ -309,6 +313,9 @@ class _ActiveTrack:
     first_on_rim: bool
     hits: int
     last_seen: float
+    world_x: float = 0.0
+    world_y: float = 0.0
+    world_valid: bool = False
     spot_id: str | None = None
     spot_estimated: bool = True
     dismissed: bool = False
@@ -322,13 +329,21 @@ class MinimapKiboTracker:
         self.max_miss_seconds = float(max_miss_seconds)
         self._next_id = 1
         self._tracks = []
+        self._caught_spot_ids = set()
         self._region = None
         self._last_fix = None
         self._last_update = -1e9
 
-    def reset(self):
+    def reset(self, *, keep_caught=False):
         self._tracks.clear()
         self._region = None
+        self._last_fix = None
+        if not keep_caught:
+            self._caught_spot_ids.clear()
+
+    def pause(self):
+        """短时弱跟踪/遮挡时保留已绑定轨迹等待短时恢复，仅清理尚未确认的噪点轨迹。"""
+        self._tracks = [tr for tr in self._tracks if tr.hits >= self.confirm_hits]
         self._last_fix = None
 
     def bind_spot(self, track_id, spot_id, estimated):
@@ -341,8 +356,33 @@ class MinimapKiboTracker:
 
     def mark_spot_removed(self, spot_id):
         """若用户手动删除某标点，当前仍在视野内的对应轨迹不再立即重复落点。"""
+        self._caught_spot_ids.discard(spot_id)
         for tr in self._tracks:
             if tr.spot_id == spot_id:
+                tr.spot_id = None
+                tr.dismissed = True
+
+    def mark_caught(self, region, x, y, existing_spots=()):
+        """记录某处特殊奇波已被抓捕，避免之后附近出现新刷奇波被误合并到已抓标点。"""
+        mpp = METERS_PER_PIXEL.get(region)
+        if not mpp or mpp <= 0 or not existing_spots:
+            return None
+        best = None
+        for spot in existing_spots:
+            sid = spot.get("id")
+            if not sid or spot.get("region") != region or sid in self._caught_spot_ids:
+                continue
+            dist_m = math.hypot(float(spot["x"]) - float(x), float(spot["y"]) - float(y)) * mpp
+            if dist_m <= CAUGHT_SPOT_MATCH_METERS and (best is None or dist_m < best[0]):
+                best = (dist_m, sid)
+        if best is not None:
+            self._caught_spot_ids.add(best[1])
+            return best[1]
+        return None
+
+    def _retire_unbound_spot_owners(self, spot_id, keeper_track_id):
+        for tr in self._tracks:
+            if tr.track_id != keeper_track_id and tr.spot_id == spot_id:
                 tr.spot_id = None
                 tr.dismissed = True
 
@@ -361,9 +401,15 @@ class MinimapKiboTracker:
             dist_m = math.hypot(sx - est_x, sy - est_y) * mpp
 
             if not estimated:
-                limit = DEDUP_UPGRADE_METERS if spot_est else DEDUP_EXACT_METERS
+                if spot_est:
+                    limit = DEDUP_UPGRADE_METERS
+                elif sid in self._caught_spot_ids:
+                    limit = DEDUP_EXACT_METERS
+                else:
+                    limit = DEDUP_ROAM_METERS
                 if dist_m <= limit:
-                    score = (0 if not spot_est else 1, dist_m)
+                    tier = 0 if (not spot_est and dist_m <= DEDUP_EXACT_METERS) else (1 if not spot_est else 2)
+                    score = (tier, dist_m)
                     if best is None or score < best[0]:
                         best = (score, spot)
                 continue
@@ -394,7 +440,7 @@ class MinimapKiboTracker:
         - ('refine', track_id, spot_id, x, y, estimated)
         """
         if fix is None or fix.region not in METERS_PER_PIXEL:
-            self.reset()
+            self.reset(keep_caught=True)
             return []
 
         region = fix.region
@@ -412,23 +458,42 @@ class MinimapKiboTracker:
         self._last_update = float(now)
 
         # 同步检查已绑定点是否被外部清空/删除
-        existing_ids = {s.get("id") for s in existing_spots if s.get("id")}
+        spot_by_id = {s.get("id"): s for s in existing_spots if s.get("id")}
         for tr in self._tracks:
-            if tr.spot_id is not None and tr.spot_id not in existing_ids:
+            if tr.spot_id is not None and tr.spot_id not in spot_by_id:
                 tr.spot_id = None
                 tr.dismissed = True
+        self._caught_spot_ids.intersection_update(spot_by_id)
 
         if not hits:
             return []
 
-        # 1-to-1 最小代价匹配：严格禁止同一帧内两只特殊奇波落到同一轨迹
+        hit_world = [
+            project_interior(fix, hit.mx, hit.my) if not hit.on_rim else None
+            for hit in hits
+        ]
+
+        # 1-to-1 最小代价匹配：结合小地图像素邻近与内部世界坐标连续性，严禁同一帧多只奇波互串
         pairs = []
         for hi, hit in enumerate(hits):
+            hw = hit_world[hi]
             for ti, tr in enumerate(self._tracks):
                 dist = math.hypot(hit.mx - tr.mx, hit.my - tr.my)
                 ang_diff = abs(_angle_diff(hit.angle, tr.angle))
+                matched = False
+                cost = dist
                 if dist <= TRACK_MATCH_DIST_PX or (hit.on_rim and tr.on_rim and ang_diff <= TRACK_RIM_ANGLE_RAD):
-                    cost = dist + (10.0 * ang_diff if (hit.on_rim and tr.on_rim) else 0.0)
+                    matched = True
+                    if hit.on_rim and tr.on_rim:
+                        cost = dist + 10.0 * ang_diff
+                elif hw is not None and tr.world_valid:
+                    dt = max(0.0, float(now) - tr.last_seen)
+                    max_world_jump_m = min(WORLD_MATCH_METERS, 8.0 + 10.0 * dt)
+                    world_dist_m = math.hypot(hw[0] - tr.world_x, hw[1] - tr.world_y) * mpp
+                    if world_dist_m <= max_world_jump_m:
+                        matched = True
+                        cost = TRACK_MATCH_DIST_PX + world_dist_m / mpp
+                if matched:
                     pairs.append((cost, hi, ti))
         pairs.sort(key=lambda item: item[0])
 
@@ -448,20 +513,34 @@ class MinimapKiboTracker:
             tr.radius = hit.radius
             tr.angle = hit.angle
             tr.on_rim = hit.on_rim
+            if hit_world[hi] is not None:
+                tr.world_x, tr.world_y = hit_world[hi]
+                tr.world_valid = True
+            else:
+                tr.world_valid = False
             tr.hits += 1
             tr.last_seen = float(now)
 
-            # 已落盘的边缘估算点随玩家靠近进入小地图内部 -> 自动校准为精确坐标
-            if (tr.spot_id is not None and not tr.dismissed and tr.spot_estimated
+            # 已落盘的标点：边缘点入内后校准；内部漫游奇波位移 >= 8m 时同步修正坐标
+            if (tr.spot_id is not None and not tr.dismissed
                     and not hit.on_rim and hit.radius < REFINE_INTERIOR_RADIUS_PX):
-                ex, ey = project_interior(fix, hit.mx, hit.my)
-                tr.spot_estimated = False
-                actions.append(("refine", tr.track_id, tr.spot_id, ex, ey, False))
+                ex, ey = hit_world[hi]
+                if tr.spot_estimated:
+                    tr.spot_estimated = False
+                    actions.append(("refine", tr.track_id, tr.spot_id, ex, ey, False))
+                else:
+                    cur_spot = spot_by_id.get(tr.spot_id)
+                    if cur_spot is not None:
+                        moved_spot_m = math.hypot(ex - float(cur_spot["x"]), ey - float(cur_spot["y"])) * mpp
+                        if moved_spot_m >= LIVE_REFINE_MOVE_METERS:
+                            actions.append(("refine", tr.track_id, tr.spot_id, ex, ey, False))
 
         # 未匹配到的新目标各自建立独立活跃轨迹
+        seen_track_ids = {self._tracks[ti].track_id for ti in used_tracks}
         for hi, hit in enumerate(hits):
             if hi in used_hits:
                 continue
+            hw = hit_world[hi]
             tr = _ActiveTrack(
                 track_id=self._next_id,
                 mx=hit.mx,
@@ -475,14 +554,23 @@ class MinimapKiboTracker:
                 first_on_rim=hit.on_rim,
                 hits=1,
                 last_seen=float(now),
+                world_x=hw[0] if hw is not None else 0.0,
+                world_y=hw[1] if hw is not None else 0.0,
+                world_valid=hw is not None,
             )
             self._next_id += 1
             self._tracks.append(tr)
+            seen_track_ids.add(tr.track_id)
 
-        # 对达到连续帧确认门槛且尚未绑定的活跃轨迹执行排他去重与落点
-        active_spot_ids = {tr.spot_id for tr in self._tracks if tr.spot_id is not None}
+        # 仅排除「本帧确实同时在场」的已绑定点，绝不让已丢失的旧轨迹锁死已有标点造成重复落点
+        active_spot_ids = {
+            self._tracks[ti].spot_id
+            for ti in used_tracks
+            if self._tracks[ti].spot_id is not None
+        }
         for tr in self._tracks:
-            if tr.dismissed or tr.spot_id is not None or tr.hits < self.confirm_hits:
+            if (tr.dismissed or tr.track_id not in seen_track_ids
+                    or tr.spot_id is not None or tr.hits < self.confirm_hits):
                 continue
             if not tr.on_rim:
                 est_x, est_y = project_interior(fix, tr.mx, tr.my)
@@ -500,9 +588,12 @@ class MinimapKiboTracker:
                 tr.spot_id = dup["id"]
                 tr.spot_estimated = bool(dup.get("estimated", False))
                 active_spot_ids.add(tr.spot_id)
-                if not estimated and tr.spot_estimated:
-                    tr.spot_estimated = False
-                    actions.append(("refine", tr.track_id, tr.spot_id, est_x, est_y, False))
+                self._retire_unbound_spot_owners(tr.spot_id, tr.track_id)
+                if not estimated:
+                    moved_m = math.hypot(float(dup["x"]) - est_x, float(dup["y"]) - est_y) * mpp
+                    if tr.spot_estimated or moved_m >= LIVE_REFINE_MOVE_METERS:
+                        tr.spot_estimated = False
+                        actions.append(("refine", tr.track_id, tr.spot_id, est_x, est_y, False))
             else:
                 actions.append(("add", tr.track_id, region, est_x, est_y, estimated))
 
