@@ -21,6 +21,7 @@ from bsm.calibrate import prior_circle, prior_distance
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
+from bsm.minimap_kibo import detect_minimap_special_kibo
 from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
                          exp_popup_region, has_exp_badge, has_pickup_text, pickup_region,
                          pickup_text_band, read_exp)
@@ -98,7 +99,7 @@ class LiveWorker:
         self.region = region
         self.tracking_selection = 0, region
         self.tracking_maps = None
-        self.sampling_errors = {"自动标记": deque(), "刷奇波识别": deque()}
+        self.sampling_errors = {"自动标记": deque(), "刷奇波识别": deque(), "小地图特殊奇波": deque()}
         self.sampling_logged = set()
         self.sampling_paused = set()
         self.map_error = None
@@ -361,6 +362,9 @@ class LiveWorker:
         last_time = None
         previous_state = None
         previous_window = (None, None, None)
+        next_kibo_check = 0.0
+        kibo_tracking_active = False
+        kibo_last_hit = 0.0
         sweep = SweepSampler(capture, self.events)
         while not self.stop.is_set():
             refreshed = self.reload_requested()
@@ -522,6 +526,26 @@ class LiveWorker:
                 previous_state = state
             display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
+            if located:
+                if start >= next_kibo_check:
+                    next_kibo_check = start + 0.25
+
+                    def _sample_minimap_kibo():
+                        nonlocal kibo_tracking_active, kibo_last_hit
+                        hits = detect_minimap_special_kibo(frame)
+                        if hits:
+                            kibo_tracking_active = True
+                            kibo_last_hit = start
+                            self.events.put(("minimap_kibo", (generation, fix, tuple(hits), start)))
+                        elif kibo_tracking_active:
+                            self.events.put(("minimap_kibo", (generation, fix, (), start)))
+                            if start - kibo_last_hit > 2.5:
+                                kibo_tracking_active = False
+
+                    self.sample_optional("小地图特殊奇波", _sample_minimap_kibo)
+            elif kibo_tracking_active:
+                kibo_tracking_active = False
+                self.events.put(("minimap_kibo_clear", None))
             if "刷奇波识别" not in self.sampling_paused:
                 args = start, snapshot, fix if located else None, generation
                 if self.sweep_active.is_set():

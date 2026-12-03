@@ -23,11 +23,12 @@ from .hotkey import GlobalHotkey, event_hotkey, hotkey_hint
 from .locator import FOG_STATE
 from .mapdata import clear_tiles, REGIONS, SIZE
 from . import migrate
+from .minimap_kibo import MinimapKiboTracker
 from .overlay import OverlayWindow, WARNING
 from .poi import POIIndex, Point, enabled
 from .regions import region_revision, regions_if_ready, set_ready_listener
-from .render import (METERS_PER_PIXEL, clear_region_render_cache, pin, player_marker, scale_pill, screen_point,
-                     viewport_image)
+from .render import (METERS_PER_PIXEL, SPECIAL_KIBO_BASE_SIZE, clear_region_render_cache, pin,
+                     player_marker, scale_pill, screen_point, special_kibo_pin, viewport_image)
 from .imageio import imread_any
 from .sweep import SweepTracker, delete_catch_image, save_catch_image, catch_image_path
 from .store import (DRAW_COLORS, MAX_STROKES, REGION_LAYER_KEYS, ROUTE_LIMIT_NOTICE, UserStore,
@@ -100,6 +101,9 @@ class MapWindow:
         set_ready_listener(lambda: worker.events.put(("regions_ready", None)))
         self.store = UserStore()
         self.sweep = SweepTracker.from_data(self.store.data["sweep"])
+        self.minimap_kibo_tracker = MinimapKiboTracker()
+        self.special_spot_items = {}
+        self._special_kibo_photo = None
         self.catch_root = self.store.path.parent.parent
         self.catch_viewer = None
         self.sweep_list_next = 0
@@ -126,6 +130,7 @@ class MapWindow:
         self.overlay.coverage = self.visible_coverage
         self.overlay.sweep = self.sweep_view
         self.overlay.catches = self.visible_catches
+        self.overlay.special_spots = self.visible_special_spots
         self.overlay.region_layers = self.region_layers
         self.overlay_snapshot = (None, None, None)
         self.overlay_revision = 0
@@ -502,6 +507,12 @@ class MapWindow:
         for label, prefix, shiny in (("＋异色", "异色", False), ("＋星彩", "星彩", False), ("＋闪光", "", True)):
             Pill(manual, lambda p=prefix, f=shiny: self.manual_catch(p, f), label,
                  compact=True).pack(side="left", padx=(0, 4))
+        self.special_spots_row = ttk.Frame(tab)
+        self.special_spots_var = tk.StringVar(value="")
+        ttk.Label(self.special_spots_row, textvariable=self.special_spots_var,
+                  style="Muted.TLabel").pack(side="left")
+        Pill(self.special_spots_row, self.clear_region_special_spots, "清空标点",
+             compact=True).pack(side="right")
         self.sweep_list = self.make_list(tab)
 
     def sync_sweep_worker(self):
@@ -532,6 +543,35 @@ class MapWindow:
             return ()
         return self.map_catches(region)
 
+    def map_special_spots(self, region):
+        return [entry for entry in self.sweep.special_spots if entry.get("region") == region]
+
+    def visible_special_spots(self, region):
+        if region == self.region and self.search_allowed_ids is not None:
+            return ()
+        return self.map_special_spots(region)
+
+    def special_kibo_image(self):
+        if self._special_kibo_photo is None:
+            size = round(SPECIAL_KIBO_BASE_SIZE * max(1.0, widgets.SCALE))
+            self._special_kibo_photo = ImageTk.PhotoImage(special_kibo_pin(size), master=self.root)
+        return self._special_kibo_photo
+
+    def remove_special_spot(self, spot_id):
+        removed = self.sweep.remove_special_spot(spot_id)
+        if removed is not None:
+            self.minimap_kibo_tracker.mark_spot_removed(spot_id)
+            self.sweep_changed()
+            self.refresh_sweep_ui()
+            self.status.set("已移除特殊奇波坐标标点")
+
+    def clear_region_special_spots(self):
+        if self.sweep.clear_special_spots(self.region):
+            self.minimap_kibo_tracker.reset()
+            self.sweep_changed()
+            self.refresh_sweep_ui()
+            self.status.set(f"已清空「{REGIONS.get(self.region, self.region)}」特殊奇波标点")
+
     def refresh_sweep_ui(self):
         stats = self.sweep_stats(self.region)
         self.sweep_record.update_label("记录中" if self.sweep.enabled else "记录", self.sweep.enabled)
@@ -547,6 +587,14 @@ class MapWindow:
         self.sweep_info.configure(text=f"点位覆盖 {percentage} · {covered}/{total} · 04:00 重置（北京时间）\n"
                                       f"今日特殊奇波 {summary['total']} · 异色 {summary['variant']} · "
                                       f"星彩 {summary['star']} · 闪光 {summary['shiny']}")
+        if hasattr(self, "special_spots_row"):
+            reg_spots = len(self.map_special_spots(self.region))
+            if reg_spots > 0:
+                self.special_spots_var.set(f"本图奇波标点：{reg_spots} 处（右键可单删）")
+                if not self.special_spots_row.winfo_manager():
+                    self.special_spots_row.pack(fill="x", pady=(0, 4), before=self.sweep_list)
+            elif self.special_spots_row.winfo_manager():
+                self.special_spots_row.pack_forget()
         origin = (self.fix.x, self.fix.y) if self.fix else self.center
         distance = lambda p: math.hypot(p.x - origin[0], p.y - origin[1])
         points = sorted(stats["uncovered"], key=distance)
@@ -1762,10 +1810,19 @@ class MapWindow:
             self.select_point(point)
             self.toggle_selected()
 
+    def hit_special_spot(self, event):
+        items = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
+        return next((self.special_spot_items[item] for item in reversed(items)
+                     if item in self.special_spot_items), None)
+
     def right_click(self, event):
         self.hide_tooltip()
         if self.draw_mode:  # 画线模式：右键拖动 = 平移地图
             self.pan_origin = (event.x, event.y, *self.center, self.view_zoom())
+            return
+        spot = self.hit_special_spot(event)
+        if spot is not None:
+            self.remove_special_spot(spot["id"])
             return
         point = self.hit(event)
         if point:
@@ -1782,12 +1839,19 @@ class MapWindow:
                 self.menu.grab_release()
 
     def hover(self, event):
-        point = self.hit(event)
-        if not point:
-            self.hide_tooltip()
-            return
+        spot = self.hit_special_spot(event)
+        if spot is not None:
+            mode_text = "方向推算 ~100m" if spot.get("estimated") else "小地图定位"
+            stamp = spot.get("time", "")
+            tip = f"特殊奇波{(' · ' + stamp) if stamp else ''}（{mode_text}）· 右键移除"
+        else:
+            point = self.hit(event)
+            if not point:
+                self.hide_tooltip()
+                return
+            tip = point.name
         c = self.canvas
-        c.itemconfigure(self.tooltip, text=point.name, state="normal")
+        c.itemconfigure(self.tooltip, text=tip, state="normal")
         c.coords(self.tooltip, event.x+14, event.y-26)
         bounds = c.bbox(self.tooltip)
         c.move(self.tooltip, min(0, c.winfo_width()-bounds[2]-6), max(0, 6-bounds[1]))
@@ -2326,7 +2390,9 @@ class MapWindow:
                 stats={key: stats[key] for key in ("kibo", "boss")},
                 uncovered=[(p.x, p.y, p.category == "地区首领") for p in stats["uncovered"]],
                 catches=[{k: c[k] for k in ("x", "y", "name", "prefix", "shiny", "time")}
-                         for c in self.map_catches(region)], catch_summary=self.sweep.catch_summary()))
+                         for c in self.map_catches(region)],
+                special_spots=self.map_special_spots(region),
+                catch_summary=self.sweep.catch_summary()))
 
     def poll_lan(self, now):
         if self.lan_start is not None and self.lan_start.done():
@@ -2648,6 +2714,35 @@ class MapWindow:
                         self.sweep_changed()
                 elif event == "sweep_catch":
                     self.record_catch(*payload)
+                elif event == "minimap_kibo":
+                    gen_ev, fix_ev, hits_ev, ts_ev = payload
+                    if gen_ev != self.generation:
+                        continue
+                    actions = self.minimap_kibo_tracker.update(
+                        fix_ev, hits_ev, ts_ev, existing_spots=self.sweep.special_spots
+                    )
+                    if actions:
+                        changed_spots = False
+                        added_count = 0
+                        for action in actions:
+                            if action[0] == "add":
+                                _, track_id, reg, sx, sy, est = action
+                                entry = self.sweep.add_special_spot(reg, sx, sy, estimated=est)
+                                self.minimap_kibo_tracker.bind_spot(track_id, entry["id"], est)
+                                changed_spots = True
+                                added_count += 1
+                            elif action[0] == "refine":
+                                _, track_id, spot_id, sx, sy, est = action
+                                if self.sweep.update_special_spot(spot_id, x=sx, y=sy, estimated=est):
+                                    changed_spots = True
+                        if changed_spots:
+                            self.sweep_changed()
+                            if self.current_tab == "sweep":
+                                self.refresh_sweep_ui()
+                            if added_count:
+                                self.status.set(f"已标记小地图特殊奇波（+{added_count}）")
+                elif event == "minimap_kibo_clear":
+                    self.minimap_kibo_tracker.reset()
                 elif event == "auto_done":
                     self.mark_auto_done(*payload)
                 elif event == "frame":
@@ -2797,6 +2892,7 @@ class MapWindow:
         if changed_view or self.drawings_dirty:
             self.draw_drawings(screen)
         self.draw_trail(screen)
+        self.draw_special_spots(screen)
         if self.done_flash and self.done_flash[0] == self.region:
             _, point = self.done_flash
             x, y = screen(point.x, point.y)
@@ -2818,6 +2914,31 @@ class MapWindow:
             c.tag_raise(self.tooltip)
         else:
             c.itemconfigure(self.player, state="hidden")
+        c.tag_raise("scale")
+        c.tag_raise(self.tooltip_box)
+        c.tag_raise(self.tooltip)
+
+    def draw_special_spots(self, screen):
+        """在地图上以醒目大图标常驻显示小地图发现的特殊奇波坐标。"""
+        c = self.canvas
+        entries = self.visible_special_spots(self.region)
+        existing = {spot["id"]: item for item, spot in self.special_spot_items.items()}
+        self.special_spot_items = {}
+        photo = self.special_kibo_image() if entries else None
+        for entry in entries:
+            sid = entry["id"]
+            item = existing.pop(sid, None)
+            x, y = screen(entry["x"], entry["y"])
+            if item is None:
+                item = c.create_image(x, y, image=photo, tags=("special_spot",))
+            else:
+                c.coords(item, x, y)
+                if c.itemcget(item, "image") != str(photo):
+                    c.itemconfigure(item, image=photo)
+            c.tag_raise(item)
+            self.special_spot_items[item] = entry
+        for item in existing.values():
+            c.delete(item)
 
     # —— 画线（玩家自己的跟跑路线）——
     def map_coords(self, event):

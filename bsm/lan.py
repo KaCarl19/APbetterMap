@@ -24,7 +24,7 @@ from .explore import COVERAGE_ALPHA, SIDE
 from .mapdata import REGIONS, RESOURCES, ROOT, SIZE, read_tile
 from .poi import CATEGORIES, FALLBACK, LANDMARKS, enabled
 from .regions import REGION_FILE, load_regions, region_revision
-from .render import pin
+from .render import pin, special_kibo_pin
 
 LOCAL_NETWORKS = tuple(map(IPv4Network, (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
@@ -115,6 +115,14 @@ def pin_png(key):
         image = pin(ICON_NAMES[int(key)])
     else:
         return None
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+@lru_cache(maxsize=1)
+def special_kibo_png():
+    image = special_kibo_pin(52)
     output = BytesIO()
     image.save(output, format="PNG")
     return output.getvalue()
@@ -281,6 +289,7 @@ class LanServer:
 
     def refresh_icons(self):
         pin_png.cache_clear()
+        special_kibo_png.cache_clear()
         self.icon_revision = secrets.token_hex(6)
 
     def publish_pois(self, region, points, filters, done, hide_done=False):
@@ -486,6 +495,7 @@ class Handler(BaseHTTPRequestHandler):
                     "enabled": False, "visible": True,
                     "day": "", "strokes": [], "stats": {"kibo": [0, 0], "boss": [0, 0], "egg": [0, 0]},
                     "catches": [], "catch_summary": {"total": 0, "shiny": 0, "star": 0, "variant": 0},
+                    "special_spots": [],
                 }))
                 version = self.lan.sweep_version
             data["version"] = version
@@ -495,6 +505,8 @@ class Handler(BaseHTTPRequestHandler):
         elif match := TILE.fullmatch(path):
             region, level, tx, ty = match.groups()
             self.send_tile(region, int(level), int(tx), int(ty))
+        elif path == "/icons/special-kibo.png":
+            self.reply(200, special_kibo_png(), "image/png", "private, max-age=86400")
         elif match := ICON.fullmatch(path):
             png = pin_png(match[1])
             if png:

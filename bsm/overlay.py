@@ -13,7 +13,7 @@ from . import capture
 from .explore import tint_image
 from .hotkey import hotkey_hint
 from .mapdata import REGIONS
-from .render import pin, player_marker, screen_point, viewport_image
+from .render import pin, player_marker, screen_point, special_kibo_pin, viewport_image
 from .theme import C
 
 TRANSPARENT, TOPMOST, TOOLWINDOW, LAYERED, NOACTIVATE = 0x20, 0x8, 0x80, 0x80000, 0x08000000
@@ -81,6 +81,7 @@ class OverlayWindow:
         self.coverage = lambda region: (None, None)
         self.sweep = lambda region: (None, None, ())
         self.catches = lambda region: ()
+        self.special_spots = lambda region: ()
         self.region_layers = lambda: (False, False, False)
         self.hwnd = self.window = self.rect = self.client = self.drag = None
         self.failed = False
@@ -421,6 +422,13 @@ class OverlayWindow:
                     x, y = screen_point(p.x, p.y, center, zoom, width, height)
                     icon = pin(p.category, p.id in done)
                     self.base.alpha_composite(icon, (round(x-icon.width/2), round(y-icon.height/2)))
+                spots = self.special_spots(region)
+                if spots:
+                    spot_icon = special_kibo_pin()
+                    for entry in spots:
+                        x, y = screen_point(entry["x"], entry["y"], center, zoom, width, height)
+                        self.base.alpha_composite(
+                            spot_icon, (round(x - spot_icon.width / 2), round(y - spot_icon.height / 2)))
             self.crop_key = crop_key
         image = self.base.copy()
         if center is not None:
