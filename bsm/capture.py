@@ -4,6 +4,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import logging
 import math
+import os
 from pathlib import PureWindowsPath
 import re
 import sys
@@ -165,6 +166,66 @@ def find_game():
     return max(candidates, default=(False, 0, None))[2]
 
 
+SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+
+def list_candidate_windows(exclude_pid=None):
+    """枚举当前可选的目标顶层窗口，返回 [(hwnd, title, exe_name, width, height), ...]。
+
+    仅保留可见、非最小化、有标题且客户区不小于 640×360 的非系统壳窗口；
+    识别为游戏客户端的窗口排在前面，其余按客户区面积降序排列。
+    """
+    if sys.platform != "win32":
+        return []
+    if exclude_pid is None:
+        exclude_pid = os.getpid()
+    items = []
+    proc_info = {}
+    path = c.create_unicode_buffer(32768)
+    title = c.create_unicode_buffer(512)
+    class_name = c.create_unicode_buffer(256)
+
+    @enum_proc
+    def visit(hwnd, _):
+        if not visible(hwnd) or iconic(hwnd):
+            return True
+        pid = w.DWORD()
+        window_pid(hwnd, c.byref(pid))
+        if exclude_pid is not None and pid.value == exclude_pid:
+            return True
+        rect = w.RECT()
+        if not client_rect(hwnd, c.byref(rect)) or rect.right < 640 or rect.bottom < 360:
+            return True
+        cls = class_name.value if window_class(hwnd, class_name, len(class_name)) else ""
+        if cls in SHELL_CLASSES:
+            return True
+        text = title.value.strip() if window_title(hwnd, title, len(title)) else ""
+        if not text:
+            return True
+        if pid.value not in proc_info:
+            handle = open_process(0x1000, False, pid.value)
+            exe_name, is_game = "", False
+            if handle:
+                try:
+                    size = w.DWORD(len(path))
+                    if process_image(handle, 0, path, c.byref(size)):
+                        exe = PureWindowsPath(path.value)
+                        exe_name = exe.name
+                        is_game = exe.suffix.casefold() == ".exe" and is_game_name(exe.stem)
+                finally:
+                    close_handle(handle)
+            proc_info[pid.value] = (exe_name, is_game)
+        exe_name, is_game = proc_info[pid.value]
+        if not is_game and game_title_fallback(text, cls, rect.right, rect.bottom):
+            is_game = True
+        items.append((is_game, rect.right * rect.bottom, int(hwnd), text, exe_name, rect.right, rect.bottom))
+        return True
+
+    enum_windows(visit, 0)
+    items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(hwnd, text, exe_name, width, height) for _, _, hwnd, text, exe_name, width, height in items]
+
+
 def window_client(hwnd):
     origin, rect = w.POINT(), w.RECT()
     if (not hwnd or not visible(hwnd) or iconic(hwnd)
@@ -199,6 +260,7 @@ class Capture:
         self.recovery_index = 0
         self.circle_source = "default"
         self.is_foreground = False
+        self.manual_hwnd = None
         self.hwnd = None
         self.next_find = 0
         self.next_calibration = 0
@@ -209,6 +271,23 @@ class Capture:
         self.logged_calibration = None
         self._window_snapshot = (None, None, None)
         self.calibration = load()["calibration"]
+
+    def set_manual_hwnd(self, hwnd):
+        """手动绑定指定目标窗口（适配网页云玩/串流等场景）；传入 None 恢复自动识别游戏窗口。"""
+        target = int(hwnd) if hwnd else None
+        if target == self.manual_hwnd:
+            return
+        self.manual_hwnd = target
+        self.hwnd = target
+        self.next_find = 0
+        self.next_calibration = 0
+        self.client_key = None
+        self.circle = None
+        self.circle_source = "default"
+        self.recovery_index = 0
+        self.check_cache = False
+        self.logged_calibration = None
+        self._window_snapshot = (target, None, None)
 
     def close(self):
         if self.screen is not None:
@@ -222,13 +301,14 @@ class Capture:
             return False
         _, width, height = self.client_key
         size = f"{width}x{height}"
-        with config._SAVE_LOCK:
-            settings = config.read_settings(strict=True)
-            stored = settings.get("calibration")
-            if isinstance(stored, dict) and size in stored:
-                del stored[size]
-                config._write(settings)
-        self.calibration.pop(size, None)
+        if self.manual_hwnd is None:
+            with config._SAVE_LOCK:
+                settings = config.read_settings(strict=True)
+                stored = settings.get("calibration")
+                if isinstance(stored, dict) and size in stored:
+                    del stored[size]
+                    config._write(settings)
+            self.calibration.pop(size, None)
         self.circle = None
         self.circle_source = "default"
         self.check_cache = False
@@ -253,7 +333,8 @@ class Capture:
             self.last_good = now
         if state == "已定位":
             self.recovery_index = 0
-            if self.circle is not None:
+            # 手动选定的浏览器/云玩窗口往往带有地址栏或黑边偏移，校准仅在当前会话保留，不写入 config.json。
+            if self.circle is not None and self.manual_hwnd is None:
                 _, width, height = self.client_key
                 self._save_calibration(f"{width}x{height}")
 
@@ -313,7 +394,7 @@ class Capture:
 
     def grab_client(self, mount_only=False, *, region=None):
         hwnd, client, _ = self.window_snapshot
-        if not hwnd or not client or foreground() != hwnd:
+        if not hwnd or not client or self.screen is None or foreground() != hwnd:
             return None
         left, top, width, height = client
         if mount_only:
@@ -351,7 +432,15 @@ class Capture:
         return result
 
     def _grab_window(self, now, calibrating, defer_recovery):
-        if now >= self.next_find:
+        if self.manual_hwnd is not None:
+            if not is_window(self.manual_hwnd):
+                self.hwnd = None
+                self.is_foreground = False
+                self.client_key = None
+                self._window_snapshot = (None, None, None)
+                return None, "已选窗口已关闭"
+            self.hwnd = self.manual_hwnd
+        elif now >= self.next_find:
             self.hwnd = find_game()
             self.next_find = now + 1
         self.is_foreground = bool(self.hwnd and foreground() == self.hwnd)
@@ -359,7 +448,7 @@ class Capture:
         if client is None:
             self.client_key = None
             self._window_snapshot = (self.hwnd, None, None)
-            return None, "未找到游戏"
+            return None, "目标窗口不可见" if self.manual_hwnd is not None else "未找到游戏"
         left, top, width, height = client
         key = self.hwnd, width, height
         size = f"{width}x{height}"
@@ -368,7 +457,7 @@ class Capture:
             self.last_good = now
             self.check_cache = False
             self.logged_calibration = None
-            cached = self.calibration.get(size)
+            cached = self.calibration.get(size) if self.manual_hwnd is None else None
             self.circle = None
             self.circle_source = "default"
             self.recovery_index = 0

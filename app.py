@@ -9,7 +9,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
 from tempfile import TemporaryFile
-from threading import Event, Thread, current_thread
+from threading import Event, Lock, Thread, current_thread
 from time import perf_counter
 
 import cv2
@@ -93,6 +93,9 @@ class LiveWorker:
         self.failed_thread = None
         self.calibration_reset = Event()
         self.resume_sampling = SimpleQueue()
+        self._target_lock = Lock()
+        self._target_dirty = Event()
+        self.manual_hwnd = None
         self.thread = None
         self.diagnostic_snapshot = None
         self.region = region
@@ -113,6 +116,24 @@ class LiveWorker:
 
     def status(self, value):
         self.events.put(("status", value))
+
+    def set_target_window(self, hwnd):
+        """设置手动目标窗口句柄（None 表示恢复自动识别游戏窗口）。"""
+        target = int(hwnd) if hwnd else None
+        with self._target_lock:
+            if target == self.manual_hwnd:
+                return
+            self.manual_hwnd = target
+            self._target_dirty.set()
+
+    def _consume_target_window(self):
+        with self._target_lock:
+            self._target_dirty.clear()
+            return self.manual_hwnd
+
+    def _current_target_window(self):
+        with self._target_lock:
+            return self.manual_hwnd
 
     def start(self):
         if self.stop.is_set() or (self.thread and self.thread.is_alive()):
@@ -362,6 +383,8 @@ class LiveWorker:
         previous_state = None
         previous_window = (None, None, None)
         sweep = SweepSampler(capture, self.events)
+        if hasattr(capture, "set_manual_hwnd"):
+            capture.set_manual_hwnd(self._consume_target_window())
         while not self.stop.is_set():
             refreshed = self.reload_requested()
             if refreshed:
@@ -370,6 +393,14 @@ class LiveWorker:
                 tracker = None
                 epoch += 1
             start = perf_counter()
+            if self._target_dirty.is_set():
+                target = self._consume_target_window()
+                if hasattr(capture, "set_manual_hwnd"):
+                    capture.set_manual_hwnd(target)
+                tracker = None
+                epoch += 1
+                last_frame = None
+                next_wide = 0
             try:
                 while True:
                     generation, region = self.selection.get_nowait()
@@ -408,8 +439,10 @@ class LiveWorker:
             if self.calibration_reset.is_set():
                 self.calibration_reset.clear()
                 try:
-                    message = ("已重置小地图校准" if capture.reset_calibration(start)
+                    missing = ("未找到目标窗口，无法重置小地图校准"
+                               if self._current_target_window() is not None
                                else "未找到游戏，无法重置小地图校准")
+                    message = "已重置小地图校准" if capture.reset_calibration(start) else missing
                 except OSError as error:
                     message = f"重置小地图校准失败：{error}"
                 else:
@@ -530,7 +563,7 @@ class LiveWorker:
                     self.sample_optional("刷奇波识别", sweep.reset)
             self.sample_optional("自动标记", sweep.sample_auto, start, snapshot,
                                  fix if located else None, generation, self.auto_done_options)
-            period = 1 if capture_state == "未找到游戏" else self.period
+            period = 1 if capture_state in ("未找到游戏", "已选窗口已关闭") else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
 
 
