@@ -14,8 +14,8 @@ import webbrowser
 from PIL import Image, ImageTk
 
 from .automark import AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
-from .capture import (ancestor, foreground, is_window, mouse_down, set_foreground, show_window,
-                      suppress_startup_activation)
+from .capture import (ancestor, foreground, is_window, list_candidate_windows, mouse_down,
+                      set_foreground, show_window, suppress_startup_activation)
 from .config import save
 from .explore import (MAX_SCAN_METERS, MIN_SCAN_METERS, SAVE_DELAY, SCAN_METERS_STEP,
                       playable_mask, scan_radius, tint_image)
@@ -168,6 +168,10 @@ class MapWindow:
         self.lan_dirty = True
         self.lan_state = None
         self.lan_published = 0
+        self.manual_target_hwnd = None
+        self.manual_target_label = None
+        self.target_picker = None
+        self.target_candidates = []
 
         set_palette(self.store.data.get("theme", "dark"))
         self.zoom = self.store.data["zooms"]["main"].get(self.region, self.zoom)
@@ -283,6 +287,10 @@ class MapWindow:
         self.status_label = ttk.Label(status_bar, textvariable=display, padding=(10, 4),
                                       style="Status.TLabel")
         self.status_label.pack(side="left")
+        self.target_window_button = Pill(status_bar, self.open_target_window_picker, "选择窗口",
+                                         compact=True, background=C.STATUS)
+        self.target_window_button.pack(side="left", padx=(0, 6))
+        self.sync_target_window_button()
         self.lan_status = tk.StringVar()
         ttk.Label(status_bar, textvariable=self.lan_status, style="Status.TLabel").pack(side="left")
         self.lan_link_button = Pill(status_bar, lambda: self.show_lan_links(self.lan_urls),
@@ -1933,6 +1941,7 @@ class MapWindow:
                 return
         if self.overlay.preview:
             self.close_overlay_card()
+        self.close_target_window_picker()
         if kind not in cards:
             cards[kind] = self.build_quick_card(kind)
         cards[kind].place(relx=1, x=-12, y=12, anchor="ne")
@@ -1986,9 +1995,133 @@ class MapWindow:
              background=C.PANEL).pack(anchor="e", pady=(8, 0))
         return card
 
+    def sync_target_window_button(self):
+        if self.manual_target_hwnd is None:
+            self.target_window_button.update_label("选择窗口", False)
+            self.target_window_button.tip = "当前：自动识别游戏窗口（网页云玩 / 串流时可点击手动指定）"
+        else:
+            self.target_window_button.update_label("已选窗口", True)
+            target = self.manual_target_label or f"HWND {self.manual_target_hwnd}"
+            self.target_window_button.tip = f"手动目标：{target}（点击切换或恢复自动）"
+
+    def build_target_window_picker(self):
+        card = self.target_picker = tk.Frame(self.canvas, bg=C.PANEL, highlightbackground=C.BORDER,
+                                             highlightthickness=1, padx=14, pady=12)
+        self.target_picker_status = tk.StringVar()
+        self.target_picker_notice = tk.StringVar()
+        tk.Label(card, text="选择目标窗口（云玩 / 串流适配）", bg=C.PANEL, fg=C.TEXT, anchor="w",
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
+        intro = tk.Label(
+            card,
+            text="默认自动识别本地游戏窗口；使用浏览器云玩或串流时，请先打开游戏画面再从下方选择对应窗口。"
+                 "手动选窗的小地图校准仅本次有效，不会覆盖本地校准。",
+            bg=C.PANEL, fg=C.MUTED, anchor="w", justify="left", wraplength=480,
+            font=("Microsoft YaHei UI", 9))
+        intro.pack(anchor="w", pady=(3, 6))
+        status_label = tk.Label(card, textvariable=self.target_picker_status, bg=C.PANEL, fg=C.ACCENT_TEXT,
+                                anchor="w", justify="left", wraplength=480, font=("Microsoft YaHei UI", 9))
+        status_label.pack(anchor="w", pady=(0, 4))
+        list_box = tk.Frame(card, bg=C.FIELD, height=round(220 * widgets.SCALE),
+                            highlightbackground=C.BORDER, highlightthickness=1)
+        list_box.pack(fill="x", pady=(2, 6))
+        list_box.pack_propagate(False)
+        self.target_list = DarkList(list_box, self._select_target_candidate, self.pin_image)
+        self.target_list.canvas.bind("<Double-Button-1>", lambda _: self.confirm_target_window())
+        self.target_list.canvas.bind("<Return>", lambda _: (self.confirm_target_window(), "break")[1])
+        notice_label = tk.Label(card, textvariable=self.target_picker_notice, bg=C.PANEL, fg=C.MUTED,
+                                anchor="w", justify="left", wraplength=480, font=("Microsoft YaHei UI", 9))
+        notice_label.pack(anchor="w", pady=(0, 8))
+        card.bind("<Configure>", lambda event: [w.configure(wraplength=max(1, event.width - 30))
+                                                for w in (intro, status_label, notice_label)])
+        actions = tk.Frame(card, bg=C.PANEL)
+        actions.pack(fill="x")
+        Pill(actions, self.refresh_target_windows, "刷新列表", compact=True,
+             background=C.PANEL).pack(side="left")
+        Pill(actions, self.reset_target_window, "恢复自动", compact=True,
+             background=C.PANEL).pack(side="left", padx=(6, 0))
+        Pill(actions, self.close_target_window_picker, "关闭", compact=True,
+             background=C.PANEL).pack(side="right")
+        Pill(actions, self.confirm_target_window, "绑定所选窗口", kind="primary", compact=True,
+             background=C.PANEL).pack(side="right", padx=(0, 6))
+        return card
+
+    def open_target_window_picker(self):
+        if self.target_picker is not None and self.target_picker.winfo_manager():
+            self.close_target_window_picker()
+            return
+        self.close_quick_card()
+        if self.overlay.preview:
+            self.close_overlay_card()
+        if self.target_picker is None:
+            self.build_target_window_picker()
+        self.refresh_target_windows()
+        width = min(540, max(320, self.canvas.winfo_width() - 24))
+        self.target_picker.place(relx=.5, rely=.5, anchor="center", width=width)
+        self.target_picker.lift()
+
+    def close_target_window_picker(self):
+        if self.target_picker is not None:
+            self.target_picker.place_forget()
+
+    def refresh_target_windows(self):
+        if self.manual_target_hwnd is None:
+            self.target_picker_status.set("当前模式：自动识别游戏窗口")
+        else:
+            target = self.manual_target_label or f"HWND {self.manual_target_hwnd}"
+            self.target_picker_status.set(f"当前模式：手动绑定 · {target}")
+        self.target_candidates = list_candidate_windows()
+        rows = [Row(f"[{exe}] {title}" if exe else title, "", f"{width}×{height}")
+                for _, title, exe, width, height in self.target_candidates]
+        selected = next((i for i, item in enumerate(self.target_candidates)
+                         if item[0] == self.manual_target_hwnd), 0 if rows else None)
+        self.target_list.set_rows(rows, selected)
+        if not rows:
+            self.target_picker_notice.set("未检测到可选窗口（请先取消最小化，并确保窗口尺寸不小于 640×360）")
+        else:
+            self.target_picker_notice.set(f"共检测到 {len(rows)} 个可选窗口；选中后点「绑定所选窗口」或双击即可生效")
+
+    def _select_target_candidate(self, index):
+        if 0 <= index < len(self.target_candidates):
+            self.target_list.selected = index
+
+    def confirm_target_window(self):
+        index = self.target_list.selected if self.target_picker is not None else None
+        if index is None or not (0 <= index < len(self.target_candidates)):
+            if self.target_picker is not None:
+                self.target_picker_notice.set("请先在列表中选中一个窗口")
+            return
+        hwnd, title, exe, _, _ = self.target_candidates[index]
+        label = f"[{exe}] {title}" if exe else title
+        self.select_target_window(hwnd, label)
+        self.close_target_window_picker()
+
+    def select_target_window(self, hwnd, label=None):
+        self.manual_target_hwnd = int(hwnd) if hwnd else None
+        self.manual_target_label = label if self.manual_target_hwnd is not None else None
+        if hasattr(self.worker, "set_target_window"):
+            self.worker.set_target_window(self.manual_target_hwnd)
+        self.searching_since = self.last_searching_frame = None
+        self.diagnostic_buttons.pack_forget()
+        self.trail.clear()
+        self.explore_previous = None
+        self.fix = self.heading = None
+        self.sync_target_window_button()
+        logging.info("已切换为手动目标窗口" if self.manual_target_hwnd is not None else "已恢复自动识别游戏窗口")
+        if self.manual_target_hwnd is None:
+            self.tracking_notice("已恢复自动识别游戏窗口")
+        else:
+            target = self.manual_target_label or f"HWND {self.manual_target_hwnd}"
+            self.tracking_notice(f"已绑定目标窗口：{target}（仅本次生效）")
+        self.request_draw()
+
+    def reset_target_window(self):
+        self.select_target_window(None)
+        self.close_target_window_picker()
+
     def open_overlay_card(self):
         """只打开设置卡片（不再顺手切换开关）；卡片开着时悬浮窗作为预览一直显示。"""
         self.close_quick_card()
+        self.close_target_window_picker()
         if not self.overlay.settings["enabled"]:
             self.set_overlay_enabled(True)
         self.overlay.preview = True
@@ -2528,7 +2661,7 @@ class MapWindow:
         snapshot = getattr(self.worker, "diagnostic_snapshot", None)
         foreground = snapshot is not None and snapshot[1]
         waiting = state == "搜索中" or (state == "小地图不可见" and foreground)
-        if fix or state == "未找到游戏":
+        if fix or state in ("未找到游戏", "已选窗口已关闭", "目标窗口不可见"):
             self.searching_since = self.last_searching_frame = None
         elif waiting:
             if self.searching_since is None:
