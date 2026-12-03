@@ -20,6 +20,7 @@ from bsm.capture import Capture, configure_process
 from bsm.calibrate import prior_circle, prior_distance
 from bsm.config import load, setup_logging
 from bsm.heading import estimate_heading
+from bsm.local_position import PositionFile, position_timestamp
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
 from bsm import special_kibo
 from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
@@ -81,7 +82,7 @@ class SearchExecutor:
 
 
 class LiveWorker:
-    def __init__(self, hz, region):
+    def __init__(self, hz, region, position_file=None):
         self.events = SimpleQueue()
         self.selection = SimpleQueue()
         self.stop = Event()
@@ -107,6 +108,7 @@ class LiveWorker:
         self.sampling_logged = set()
         self.sampling_paused = set()
         self.map_error = None
+        self.position_file = position_file
         self.period = 1 / min(15, max(1, hz))
 
     def drain(self):
@@ -438,6 +440,7 @@ class LiveWorker:
             if capture.preferred_window is not game_window:
                 capture.preferred_window = game_window
                 capture.next_find = start
+            observed_at_ms = position_timestamp() if self.position_file else None
             try:
                 previous_circle = capture.circle
                 frame, capture_state = capture.grab(
@@ -551,6 +554,11 @@ class LiveWorker:
                 logging.info("%s", state)
                 previous_state = state
             display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
+            if self.position_file:
+                fresh = tracker.anchor is not None and tracker.anchor[0] is fix and tracker.anchor[1] == start
+                self.position_file.observe(
+                    observed_at_ms, fix, heading,
+                    confirmed=located and fresh and not tracker.provisional and not calibrating)
             self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
             if "刷奇波识别" not in self.sampling_paused:
                 self.sample_optional("刷奇波识别", sweep.sample, start, snapshot,
@@ -773,14 +781,16 @@ def bring_existing_window_to_front():
 
 def main():
     parser = argparse.ArgumentParser(description="蓝原更好的地图 APbetterMap")
-    parser.add_argument("--selftest", type=Path, metavar="截图目录", help="离线跟踪截图")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--selftest", type=Path, metavar="截图目录", help="离线跟踪截图")
+    mode.add_argument("--position-file", type=Path, metavar="新JSON文件", help="将当前定位写入本机快照")
     args = parser.parse_args()
     if args.selftest:
         cv2.setNumThreads(2)
         selftest(args.selftest)
         return
     try:
-        run_window()
+        run_window(args.position_file)
     except Exception as error:
         logging.exception("蓝原更好的地图启动失败")
         show_startup_error(error)
@@ -793,7 +803,7 @@ def show_startup_error(error):
         "蓝原更好的地图", 0x10)
 
 
-def run_window():
+def run_window(position_path=None):
     import ctypes
     # 单实例：已经开着就直接退出（不弹窗、不抢焦点）
     _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\APbetterMap.single")
@@ -816,6 +826,7 @@ def run_window():
     from bsm.hotkey import GlobalHotkey
     hotkey = GlobalHotkey()
     done_hotkey = GlobalHotkey(binding_id=2)
+    position_file = None
     try:
         from bsm.capture import foreground
         previous = foreground()  # 启动前的前台窗口（通常是游戏），稍后还给它
@@ -833,8 +844,14 @@ def run_window():
                 root.iconbitmap(default=str(icon))
             except tk.TclError:
                 logging.warning("无法设置窗口图标", exc_info=True)
+        if position_path is not None:
+            try:
+                position_file = PositionFile(position_path)
+            except (ValueError, OSError):
+                logging.exception("无法启用本机定位快照")
         worker = LiveWorker(float(settings["hz"]),
-                            None if settings["region"] == "auto" else settings["region"])
+                            None if settings["region"] == "auto" else settings["region"],
+                            position_file)
         worker.prefer = settings.get("last_region")  # 先加载上次所在的区域
         if startup_error:
             worker.events.put(("loading", startup_error))
@@ -849,6 +866,8 @@ def run_window():
         window.search_migration()
         root.mainloop()
     finally:
+        if position_file:
+            position_file.close()
         hotkey.stop()
         done_hotkey.stop()
 
