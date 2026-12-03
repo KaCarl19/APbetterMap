@@ -107,6 +107,26 @@ pythonw app.py
 
 点位可能包含尚未开放的内容。距离按「游戏 1 单位 = 1 米」换算。
 
+## 本机定位快照（可选）
+
+需要让同一台电脑上的工具读取位置时，可以用 `--position-file` 指定一个尚不存在的 JSON 文件。把文件放在自己控制的本地目录中。
+
+```powershell
+python app.py --position-file "C:\path\to\position.json"
+```
+
+成品程序也接受同一个参数。它只更新这一个快照文件，不需要开启手机网页同步。
+
+| 字段 | 含义 |
+| --- | --- |
+| `version` | 快照格式版本，目前为 1 |
+| `observedAtMs`、`maxAgeMs` | 采集轮次开始的 Unix 时间（毫秒）和最长使用时限 |
+| `valid`、`status` | 当前截图的定位是否确认。状态为 `starting`、`tracking`、`unavailable` 或 `stopped` |
+| `region`、`x`、`y` | 区域键和 z7 底图像素坐标，原点在左上角，横坐标向右、纵坐标向下 |
+| `heading` | 上为 0°、顺时针增大。箭头无法辨认时为 `null` |
+
+启动、失锁、校准、仅有暂定位置或退出时，坐标及朝向为空。读取方应忽略 `valid` 不为 `true`、时间戳超前或已过 `maxAgeMs` 的记录，包括进程崩溃后留下的文件。正常退出会写失效快照，下次启动请选择新文件。
+
 ## 开发
 
 ```powershell
