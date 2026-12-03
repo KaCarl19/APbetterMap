@@ -40,7 +40,7 @@ def clamp_sweep_radius(value, default):
 
 def sweep_defaults():
     return dict(enabled=False, visible=True, day="", strokes={}, catches=[],
-                mount_radius=100, foot_radius=35)
+                special_spots=[], mount_radius=100, foot_radius=35)
 
 
 REGION_LAYER_KEYS = ("region_borders", "region_names", "region_outer")
@@ -209,6 +209,34 @@ def _clean_sweep(raw):
                     "image": image,
                 })
         result["catches"] = kept_catches
+    special_spots = raw.get("special_spots")
+    if isinstance(special_spots, list):
+        kept_spots = []
+        seen_spots = set()
+        for entry in special_spots[:200]:
+            if not isinstance(entry, dict):
+                continue
+            sid = entry.get("id")
+            stime = entry.get("time")
+            region = entry.get("region")
+            x, y = entry.get("x"), entry.get("y")
+            estimated = entry.get("estimated", False)
+            if (isinstance(sid, str) and sid and isinstance(stime, str)
+                    and isinstance(region, str) and region in REGIONS and _number(x) and _number(y)
+                    and isinstance(estimated, bool)):
+                sid = sid[:32]
+                if sid in seen_spots:
+                    continue
+                seen_spots.add(sid)
+                kept_spots.append({
+                    "id": sid,
+                    "time": stime[:16],
+                    "region": region,
+                    "x": round(min(float(SIZE), max(0.0, float(x))), 1),
+                    "y": round(min(float(SIZE), max(0.0, float(y))), 1),
+                    "estimated": estimated,
+                })
+        result["special_spots"] = kept_spots
     return result
 
 

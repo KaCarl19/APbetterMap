@@ -493,6 +493,40 @@ function drawCatches() {
     ctx.restore();
   }
 }
+function specialKiboIconPath() {
+  return "/icons/special-kibo.png?v=" + state.icons;
+}
+function drawSpecialSpots() {
+  const spots = sweep && sweep.special_spots || [];
+  if (!spots.length) return;
+  const path = specialKiboIconPath();
+  const entry = icons.get(path);
+  if (!expired && activePage && imageNeedsLoad(entry)) {
+    loadImage(icons, path);
+  }
+  const sz = 27, half = sz / 2;
+  for (const s of spots) {
+    const [x, y] = screen(s.x, s.y);
+    if (x < -20 || y < -20 || x > width + 20 || y > height + 20) continue;
+    if (entry && entry.image) {
+      icons.delete(path);
+      icons.set(path, entry);
+      ctx.drawImage(entry.image, x - half, y - half, sz, sz);
+    } else {
+      ctx.fillStyle = "#9b7cff";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, 10, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    const sid = "spot:" + s.id;
+    if (selected === sid) {
+      ctx.strokeStyle = "#ebc57a";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, 15, 0, Math.PI * 2); ctx.stroke();
+    }
+    hits.push({x, y, id:sid});
+  }
+}
 
 function useState(next) {
   if (!next.region) return;
@@ -697,7 +731,10 @@ async function loadPois() {
     poiVersion = payload.version;
     pois = payload.points;
     categories = payload.categories;
-    if (selected && !pois.some(p => p.id === selected)) selected = null;
+    if (selected && !pois.some(p => p.id === selected)
+        && !(sweep && sweep.special_spots || []).some(s => "spot:" + s.id === selected)) {
+      selected = null;
+    }
     updateSheet();
     needsDraw = true;
   } catch {
@@ -715,6 +752,22 @@ function iconPath(p) {
 }
 function updateSheet() {
   const wasHidden = $("sheet").hidden;
+  const spot = selected && String(selected).startsWith("spot:")
+    && (sweep && sweep.special_spots || []).find(s => "spot:" + s.id === selected);
+  if (spot) {
+    $("sheet").hidden = false;
+    if (wasHidden) layoutPanels();
+    const path = specialKiboIconPath();
+    if ($("pin").getAttribute("src") !== path) $("pin").src = path;
+    $("name").textContent = "特殊奇波";
+    const mode = spot.estimated ? "方向推算 ~100m" : "小地图定位";
+    const distance = state.fix && state.m_per_px ?
+      Math.round(Math.hypot(spot.x - state.x, spot.y - state.y) * state.m_per_px) : null;
+    $("details").textContent = mode + (spot.time ? " · " + spot.time : "") +
+      (distance == null ? "" : " · " + distance + " 米");
+    $("done").hidden = true;
+    return;
+  }
   const point = selected && pois.find(p => p.id === selected);
   $("sheet").hidden = !point;
   if (wasHidden !== $("sheet").hidden) layoutPanels();
@@ -1018,6 +1071,7 @@ function frame(now) {
       drawSweep();
       drawPins();
       drawCatches();
+      drawSpecialSpots();
       drawPlayer(marker);
     } finally {
       ctx.restore();
