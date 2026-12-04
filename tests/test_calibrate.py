@@ -116,6 +116,20 @@ class CalibrationTests(unittest.TestCase):
             source.report("已定位", 2)
             self.assertEqual(config.load()["calibration"], {"2560x1440": [260, 165, 123]})
 
+    def test_recovery_keeps_verified_circle_when_hud_is_missing(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(config, "PATH", Path(directory) / "config.json"),
+              patch("mss.mss"), patch.object(Capture, "_grab"),
+              patch("bsm.capture.calibrate_minimap", return_value=(None, None)) as detect):
+            source = Capture()
+            source.circle = (193, 165, 123)
+            source.calibration["2560x1440"] = list(source.circle)
+            source.circle_source = "cache"
+            source.recovery_index = 1
+            source._calibrate(0, 0, 2560, 1440, "2560x1440", recover=True)
+            self.assertEqual(source.circle, (193, 165, 123))
+            self.assertEqual(detect.call_args.args[2], source.circle)
+
     def test_cutscenes(self):
         w, h = 2560, 1440
         frame = np.full((h, w, 3), 12, dtype=np.uint8)

@@ -1,5 +1,6 @@
 """蓝原更好的地图（APbetterMap）入口。"""
 import argparse
+import os
 import uuid
 from collections import OrderedDict, deque
 from concurrent.futures import Future
@@ -13,13 +14,14 @@ from threading import Event, Lock, Thread, current_thread
 from time import perf_counter, sleep
 
 import cv2
+import numpy as np
 
 from bsm.assets import download_all, download_bundle, missing_assets
 from bsm import capture as capture_api
 from bsm.capture import Capture, configure_process
 from bsm.calibrate import prior_circle, prior_distance
-from bsm.config import load, setup_logging
-from bsm.heading import estimate_heading
+from bsm.config import load, normalize_hz, setup_logging
+from bsm.heading import HeadingTracker, estimate_heading
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
 from bsm import special_kibo
 from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
@@ -28,7 +30,7 @@ from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTE
 from bsm.overlay import intersects_roi
 from bsm.mount import MountMonitor, detect_mobile_mount_state, detect_mount_state
 from bsm.poi import FILES, POIIndex
-from bsm.locator import FOG_STATE, Matcher, SCALES, WIDE_SCALES, Tracker
+from bsm.locator import FOG_STATE, HUD_RELOCK_MAX_AGE, Matcher, SCALES, WIDE_SCALES, Tracker
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
 
 
@@ -133,7 +135,12 @@ class LiveWorker:
         self.sampling_logged = set()
         self.sampling_paused = set()
         self.map_error = None
-        self.period = 1 / min(15, max(1, hz))
+        self.set_hz(hz)
+
+    def set_hz(self, hz):
+        self.hz = normalize_hz(hz)
+        self.period = 1 / self.hz
+        return self.hz
 
     def drain(self):
         for _ in range(POLL_EVENT_LIMIT):
@@ -394,6 +401,7 @@ class LiveWorker:
         last_time = None
         previous_state = None
         previous_window = (None, None, None)
+        heading_tracker = HeadingTracker()
         sweep = SweepSampler(capture, self.events)
         sweep.reset_request = self.mount_reset
         kibo_monitor = special_kibo.SpecialKiboMonitor()
@@ -488,7 +496,14 @@ class LiveWorker:
                 capture.is_foreground is True, snapshot[0],
                 dark_client=getattr(capture, "dark_client", False) is True)
             if capture.circle != previous_circle or capture.client_key != previous_key:
+                previous_tracker = tracker
                 tracker = Tracker(matcher, effective)
+                if (capture.client_key is not None and capture.client_key == previous_key
+                        and previous_tracker.confirmed_fix is not None):
+                    tracker.confirmed_fix = tracker.last_fix = previous_tracker.confirmed_fix
+                    tracker.confirmed_fix_time = tracker.last_fix_time = previous_tracker.confirmed_fix_time
+                    tracker.hud_relock_until = (previous_tracker.confirmed_fix_time
+                                                + HUD_RELOCK_MAX_AGE)
                 epoch += 1
                 last_frame = None
             if snapshot[0] != previous_window[0] or capture.client_key != previous_key:
@@ -518,20 +533,21 @@ class LiveWorker:
                 except Exception:
                     self.special_kibo_failed = True
                     logging.exception("特殊奇波提醒出错")
-            was_visible = tracker.visible
-            was_matchable = tracker.matchable
             fix, state, _ = tracker.step(frame, start)
-            if (tracker.visible != was_visible or tracker.matchable != was_matchable
-                    or (pending and fix and not tracker.provisional)):
+            if pending and fix and not tracker.provisional:
                 epoch += 1
-            if pending and pending[0].done():
+            if pending and pending[0].done() and (
+                    pending[1] != epoch or tracker.matchable
+                    or start - pending[2] > tracker.freshness):
                 future, request_epoch, sample_time, result_scope = pending
                 try:
                     vote, elapsed = future.result()
                     search_durations.append(elapsed / 1000)
                     logging.debug("全图搜索 %.1f 毫秒", elapsed)
-                    if request_epoch != epoch or not tracker.matchable:
+                    if request_epoch != epoch:
                         outcome = "epoch-reset"
+                    elif not tracker.matchable:
+                        outcome = "stale-dropped"
                     else:
                         tracker.last_search_s = elapsed / 1000
                         if start - sample_time > tracker.freshness:
@@ -594,7 +610,10 @@ class LiveWorker:
                  "region_choice": region or "auto", "searched_scope": scope or "auto",
                  "loaded_regions": list(matcher.levels), "search_outcomes": tuple(outcomes)})
             located = frame is not None and fix is not None and state == "已定位"
-            heading = estimate_heading(frame) if located else None
+            heading_context = (generation, snapshot[0], fix.region) if fix else None
+            measured = estimate_heading(frame) if (fix is not None and tracker.visible
+                                                   and isinstance(frame, np.ndarray)) else None
+            heading = heading_tracker.update(measured, start, heading_context)
             elapsed = (perf_counter()-start)*1000
             fps = 1/(start-last_time) if last_time is not None else 0
             last_time = start
@@ -822,9 +841,11 @@ def selftest(folder):
     maps = {region: MapData(region) for region in build_maps(status=print)}
     matcher = Matcher(maps)
     total = locked = 0
+    heading_tracker = HeadingTracker()
     for path, now, fix, state, _, _ in replay(folder, matcher):
         frame = read_image(path)
-        heading = estimate_heading(frame) if state != "小地图不可见" else None
+        measured = estimate_heading(frame) if fix is not None and frame is not None else None
+        heading = heading_tracker.update(measured, now, fix.region if fix else None)
         total += state != "小地图不可见"
         locked += state == "已定位"
         coordinates = (f"{fix.region} {fix.x:.0f},{fix.y:.0f} "
@@ -879,7 +900,11 @@ def bring_existing_window_to_front():
 def main():
     parser = argparse.ArgumentParser(description="蓝原更好的地图 APbetterMap")
     parser.add_argument("--selftest", type=Path, metavar="截图目录", help="离线跟踪截图")
+    parser.add_argument("--capture", choices=("wgc", "mss"),
+                        help="抓屏后端（默认 MSS）")
     args = parser.parse_args()
+    if args.capture is not None:
+        os.environ["APBETTERMAP_CAPTURE"] = args.capture
     if args.selftest:
         cv2.setNumThreads(2)
         selftest(args.selftest)

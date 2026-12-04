@@ -12,7 +12,7 @@ import time
 from . import fsutil
 from .mapdata import REGIONS, ROOT
 
-DEFAULTS = {"geometry": "840x650-30+80", "zoom": 1.0, "hz": 5, "region": "auto", "last_region": "xysg"}
+DEFAULTS = {"geometry": "840x650-30+80", "zoom": 1.0, "hz": 15, "kibo_filter": None, "region": "auto", "last_region": "xysg"}
 PATH = ROOT / "config.json"
 _SAVE_LOCK = Lock()
 
@@ -38,6 +38,16 @@ def valid_geometry(value):
         r"\d{1,8}x\d{1,8}[+-]-?\d{1,8}[+-]-?\d{1,8}", value.strip()))
 
 
+def normalize_hz(value):
+    try:
+        hz = float(value)
+        if math.isfinite(hz):
+            return min(60.0, max(1.0, hz))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return DEFAULTS["hz"]
+
+
 def sanitize_settings(raw):
     settings = {**DEFAULTS, **raw}
     for key in ("last_region", "region"):
@@ -52,6 +62,9 @@ def sanitize_settings(raw):
             settings[key] = value if math.isfinite(value) else DEFAULTS[key]
         except (ValueError, TypeError, OverflowError):
             settings[key] = DEFAULTS[key]
+    settings["hz"] = normalize_hz(settings["hz"])
+    names = settings.get("kibo_filter")
+    settings["kibo_filter"] = sorted({name for name in names if isinstance(name, str) and name}) if isinstance(names, list) else None
     if not isinstance(settings.get("calibration"), dict):
         settings["calibration"] = {}
     return settings

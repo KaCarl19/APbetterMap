@@ -259,8 +259,8 @@ def download_bundle(progress, stop_event, *, root=ROOT / "maps", release=None, o
 
     返回新写入的文件数。取消时返回 0；找不到素材包或网络失败时抛出异常，由调用方改用原站备用。
     """
-    from .update import assets_bundle, latest_release
-    release = release or latest_release(opener=opener)
+    from .update import assets_bundle, cached_latest_release, latest_release
+    release = release or (cached_latest_release() if opener is urlopen else latest_release(opener=opener))
     bundle = assets_bundle(release)
     if bundle is None:
         raise LookupError("最新发布里没有素材包")

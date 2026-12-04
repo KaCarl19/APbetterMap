@@ -18,13 +18,13 @@ from .automark import AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
 from .capture import (ENGINE_CLASSES, GameWindowPreference, ancestor, browser_window, foreground, web_browser,
                       game_window_choices, is_window, mouse_down, preferred_game_window, set_foreground,
                       show_window, suppress_startup_activation)
-from .config import save
+from .config import normalize_hz, save
 from .hotkey import GlobalHotkey, event_hotkey, hotkey_hint
 from .locator import FOG_STATE
 from .mapdata import clear_tiles, REGIONS, SIZE
 from . import migrate
 from .overlay import OverlayWindow, WARNING, short_tracker_status
-from .poi import POIIndex, Point, enabled
+from .poi import KIBO_TARGET_CATEGORIES, POIIndex, Point, enabled, is_target, target_ids
 from .regions import region_revision, regions_if_ready, set_ready_listener
 from .render import (GAME_PIN_STYLE, LEGACY_PIN_STYLE, METERS_PER_PIXEL, SpawnViewport,
                      clear_region_render_cache,
@@ -109,6 +109,9 @@ def nearest_auto_candidate(index, fix, region, filters, done, hint):
 class MapWindow:
     def __init__(self, root, settings, worker, lan_factory, hotkey, done_hotkey=None):
         self.root, self.settings, self.worker = root, settings, worker
+        names = settings.get("kibo_filter")
+        self.kibo_targets = None if names is None else frozenset(names)
+        self.follow_clock = perf_counter()
         set_ready_listener(lambda: worker.events.put(("regions_ready", None)))
         self.store = UserStore()
         self.route_presets = load_route_presets()
@@ -413,7 +416,7 @@ class MapWindow:
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.report_callback_exception = self.callback_error
         root.bind("<Destroy>", self.cancel_timers, add="+")
-        self.poll_timer = root.after(40, self.poll)
+        self.poll_timer = root.after(16, self.poll)
         if self.sweep.version:
             self.schedule_save()
         if self.lan_settings().get("enabled"):
@@ -596,8 +599,81 @@ class MapWindow:
             self.special_kibo_buttons[key] = button
             button.update_label(label, self.store.data[key])
             button.pack(side="left", padx=(0, px(4)))
+        self.kibo_filter_button = Pill(tab, self.open_kibo_filter, "奇波筛选：全部", compact=True)
+        self.kibo_filter_button.pack(fill="x", pady=(0, 4))
+        self.refresh_kibo_filter_button()
         self.sweep_list = self.make_list(tab, "暂无未扫点位")
 
+
+    def refresh_kibo_filter_button(self):
+        names = self.kibo_targets
+        label = "全部" if names is None else f"已选 {len(names)} 种"
+        self.kibo_filter_button.update_label(f"奇波筛选：{label}", names is not None)
+
+    def apply_kibo_filter(self, names):
+        self.kibo_targets = None if names is None else frozenset(names)
+        self.settings["kibo_filter"] = None if names is None else sorted(self.kibo_targets)
+        if (self.kibo_targets is not None and self.selected is not None
+                and self.selected.category != "自定义标记"
+                and not is_target(self.selected, self.kibo_targets)):
+            self.select_point(None)
+        self.refresh_kibo_filter_button()
+        self.map_cache = self.sweep_draw_key = None
+        self.dirty_layers = True
+        self.overlay_revision += 1
+        self.lan_dirty = True
+        self.refresh_sweep_ui()
+        self.request_draw()
+        try:
+            save(self.settings)
+        except OSError:
+            logging.exception("保存奇波筛选失败")
+            self.status.set("保存设置失败")
+
+    def open_kibo_filter(self):
+        current = self.kibo_targets
+        names = {p.name for index in self.pois.values() for p in index.points
+                 if p.category in KIBO_TARGET_CATEGORIES}
+        names.update(current or ())
+        if not names:
+            self.status.set("地图点位尚未加载")
+            return
+        names = sorted(names)
+        dialog = tk.Toplevel(self.root)
+        dialog.title("奇波筛选")
+        dialog.transient(self.root)
+        dialog.configure(bg=C.PANEL)
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="选择要显示的奇波及首领").pack(anchor="w", pady=(0, 6))
+        row = ttk.Frame(body)
+        row.pack(fill="both", expand=True)
+        listing = tk.Listbox(row, selectmode="multiple", exportselection=False,
+                             bg=C.FIELD, fg=C.TEXT, selectbackground=C.SELECTED,
+                             selectforeground=C.TEXT, height=16, width=28)
+        bar = ttk.Scrollbar(row, orient="vertical", command=listing.yview)
+        listing.configure(yscrollcommand=bar.set)
+        listing.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        for i, name in enumerate(names):
+            listing.insert("end", name)
+            if current is not None and name in current:
+                listing.selection_set(i)
+        actions = ttk.Frame(body)
+        actions.pack(fill="x", pady=(8, 0))
+
+        def apply(selection):
+            self.apply_kibo_filter(selection)
+            dialog.destroy()
+
+        Pill(actions, lambda: listing.selection_set(0, "end"), "全选", compact=True).pack(side="left")
+        Pill(actions, lambda: listing.selection_clear(0, "end"), "清空", compact=True).pack(side="left", padx=4)
+        Pill(actions, lambda: apply(None), "恢复全部", compact=True).pack(side="left")
+        Pill(actions, lambda: apply([names[i] for i in listing.curselection()]),
+             "应用", kind="primary", compact=True).pack(side="right")
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        dialog.grab_set()
+        listing.focus_set()
 
     def build_routes_tab(self):
         """「路线」页：我的路线（画线、导入导出、分享码）+ 预设路线。"""
@@ -744,7 +820,8 @@ class MapWindow:
         return self.sweep.version, grid.cells if grid.cells.any() else None
 
     def uncovered_view(self, region, zoom):
-        if self.current_tab == "sweep" and zoom <= UNCOVERED_MAX_ZOOM:
+        if (getattr(self, "kibo_targets", None) is None
+                and self.current_tab == "sweep" and zoom <= UNCOVERED_MAX_ZOOM):
             return self.sweep_stats(region)["uncovered"]
         return ()
 
@@ -752,7 +829,8 @@ class MapWindow:
         return [entry for entry in self.sweep.today_catches() if entry["region"] == region]
 
     def visible_catches(self, region):
-        if region == self.region and self.search_allowed_ids is not None:
+        if (getattr(self, "kibo_targets", None) is not None
+                or (region == self.region and self.search_allowed_ids is not None)):
             return ()
         return self.map_catches(region)
 
@@ -781,7 +859,8 @@ class MapWindow:
                                        f"星彩 {summary['star']} / 闪光 {summary['shiny']}）")
         origin = (self.fix.x, self.fix.y) if self.fix else self.center
         distance = lambda p: math.hypot(p.x - origin[0], p.y - origin[1])
-        points = sorted(stats["uncovered"], key=distance)
+        names = getattr(self, "kibo_targets", None)
+        points = sorted((p for p in stats["uncovered"] if names is None or is_target(p, names)), key=distance)
         self.set_list(self.sweep_list, points, [p.name for p in points],
                       [f"{distance(p) * METERS_PER_PIXEL[self.region]:.0f} 米" for p in points])
 
@@ -1945,9 +2024,11 @@ class MapWindow:
 
     def start_update_check(self):
         def check():
-            from .update import is_newer, latest_release
+            from .update import ReleaseCheckDeferred, cached_latest_release, is_newer
             try:
-                release = latest_release()
+                release = cached_latest_release()
+            except ReleaseCheckDeferred:
+                return
             except Exception:  # noqa: BLE001 — 没网或 GitHub 不可用时静默跳过
                 logging.info("检查新版本失败", exc_info=True)
                 return
@@ -2352,6 +2433,16 @@ class MapWindow:
     def close_lan_card(self):
         self.lan_card.place_forget()
 
+    def apply_tracking_hz(self):
+        hz = self.worker.set_hz(self.tracking_hz.get())
+        self.settings["hz"] = hz
+        self.tracking_hz.set(f"{hz:g}")
+        try:
+            save(self.settings)
+        except OSError:
+            logging.exception("保存定位频率失败")
+            self.status.set("保存设置失败")
+
     def build_overlay_card(self):
         card = self.overlay_card = tk.Frame(self.canvas, bg=C.PANEL, highlightbackground=C.BORDER,
                                             highlightthickness=1, padx=14, pady=10)
@@ -2406,6 +2497,18 @@ class MapWindow:
             rows.append(frame)
             return frame
 
+        label(body, "定位与刷新", bold=True).pack(anchor="w")
+        line = row()
+        label(line, "定位频率 (Hz)").pack(side="left")
+        self.tracking_hz = tk.StringVar(value=f'{normalize_hz(self.settings["hz"]):g}')
+        hz_input = ttk.Spinbox(line, from_=1, to=60, increment=1,
+                               textvariable=self.tracking_hz, width=5)
+        hz_input.pack(side="left", padx=6)
+        Pill(line, self.apply_tracking_hz, "应用", compact=True, background=C.PANEL).pack(side="left")
+        hz_input.bind("<Return>", lambda _: self.apply_tracking_hz())
+        hz_tip = label(body, "1–60 Hz；悬浮窗绘制上限为 60 Hz。", muted=True)
+        hz_tip.pack(anchor="w", pady=(0, 8))
+
         label(body, "悬浮小地图", bold=True).pack(anchor="w")
         intro = label(body, "打开此卡时持续预览；关闭后仅在游戏处于前台时显示。",
                       muted=True)
@@ -2436,7 +2539,7 @@ class MapWindow:
         self.overlay_exclude_button.pack(side="left")
         exclusion_tip = label(body, "开启后可在支持的录屏或直播中隐藏悬浮窗，效果取决于捕获方式。", muted=True)
         exclusion_tip.pack(anchor="w")
-        wrapped_labels = [intro, tip, exclusion_tip]
+        wrapped_labels = [hz_tip, intro, tip, exclusion_tip]
         self.overlay_sweep_button = Pill(row(), self.toggle_sweep_visibility, "显示已扫区域",
                                          background=C.PANEL)
         self.overlay_sweep_button.pack(side="left")
@@ -3140,8 +3243,15 @@ class MapWindow:
                 index = self.pois.get(region)
                 markers = (Point(m["id"], m["name"], "自定义标记", m["x"], m["y"])
                            for m in self.store.markers(region))
-                points = chain(index.points if index else (), markers)
-                self.lan.publish_pois(region, points, self.store.data["filters"],
+                names = getattr(self, "kibo_targets", None)
+                filters = self.store.data["filters"]
+                if names is None:
+                    points = chain(index.points if index else (), markers)
+                else:
+                    ids = target_ids(index, names)
+                    points = chain((p for p in index.points if p.id in ids) if index else (), markers)
+                    filters = {**filters, **dict.fromkeys(KIBO_TARGET_CATEGORIES, True), "自定义标记": True}
+                self.lan.publish_pois(region, points, filters,
                                       self.store.done(region), self.hide_done.get())
             self.lan_dirty = False
         if now - self.lan_published >= .2:
@@ -3153,6 +3263,7 @@ class MapWindow:
                          fix=fix is not None, trail=[(float(x), float(y)) for x, y in self.trail],
                          m_per_px=METERS_PER_PIXEL[self.region], map_ready=self.region in self.maps,
                          tiles=self.lan.tile_revision, icons=self.lan.icon_revision,
+                         target_filter=getattr(self, "kibo_targets", None) is not None,
                          game_icons=self.lan.pin_style == GAME_PIN_STYLE,
                          region_layers=self.region_layers(), region_revision=region_revision())
             if now < getattr(self, "special_kibo_until", 0):
@@ -3701,18 +3812,21 @@ class MapWindow:
                 self.close_migration_card()
             if self.current_tab == "nearby":
                 self.refresh_nearby()
+            dt = max(0.0, now - self.follow_clock)
+            self.follow_clock = now
             if self.fix and self.follow:
                 dx, dy = self.fix.x-self.center[0], self.fix.y-self.center[1]
                 if dx or dy:
                     if math.hypot(dx, dy)*self.view_zoom() < .8:
                         self.center = self.fix.x, self.fix.y
                     else:
-                        self.center = self.center[0]+dx*.33, self.center[1]+dy*.33
+                        alpha = -math.expm1(-dt / .045)
+                        self.center = self.center[0]+dx*alpha, self.center[1]+dy*alpha
                     self.request_draw()
             if getattr(self, "draw_deferred", False) and self.root.state() != "iconic":
                 self.request_draw()
         finally:
-            self.poll_timer = self.root.after(40, self.poll)
+            self.poll_timer = self.root.after(16, self.poll)
 
     def refresh_daily_explore(self, now):
         if self.sweep.ensure_fresh_day():
@@ -3774,7 +3888,8 @@ class MapWindow:
             return
         zoom = self.view_zoom()
         c.delete("uncovered-hint")
-        if self.current_tab == "sweep" and zoom > UNCOVERED_MAX_ZOOM:
+        if (getattr(self, "kibo_targets", None) is None
+                and self.current_tab == "sweep" and zoom > UNCOVERED_MAX_ZOOM):
             hint = c.create_text(width-px(12), height-px(12), anchor="se", fill=C.TEXT,
                                  text="缩小地图查看未扫点位", font=widgets.FONT, tags="uncovered-hint")
             x1, y1, x2, y2 = c.bbox(hint)
@@ -4375,6 +4490,10 @@ class MapWindow:
         done = self.store.done(region)
         filters = self.store.data["filters"]
         allowed = self.search_allowed_ids if region == self.region else None
+        names = getattr(self, "kibo_targets", None)
+        if names is not None:
+            targets = target_ids(index, names) | {p.id for p in extras}
+            allowed = targets if allowed is None else targets & allowed
         if index is None and allowed is not None:
             index = POIIndex(())
         if index:

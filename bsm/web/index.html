@@ -629,7 +629,7 @@ function drawSweep() {
   }
 }
 function drawCatches() {
-  if (!sweep) return;
+  if (!sweep || state.target_filter) return;
   ctx.save();
   try {
     ctx.fillStyle = sweep.catch_color || "#FFD978";
@@ -1092,7 +1092,7 @@ function drawPins() {
   hits = [];
   function draw(p) {
     const meta = category(p);
-    if (zoom < .25 && p.id !== selected && !LANDMARKS.has(meta.group)) return;
+    if (!state.target_filter && zoom < .25 && p.id !== selected && !LANDMARKS.has(meta.group)) return;
     const gx = p.x * zoom, gy = p.y * zoom;
     const x = gx + left, y = gy + top;
     const cell = Math.floor(gx / spacing) + ":" + Math.floor(gy / spacing);
