@@ -195,9 +195,64 @@ def calibrate_minimap(client_bgr, client_size=None, cached=None, *, prefer_hough
         return detected, "prior"
     if not use_hough:
         return (detected, "prior") if detected else (None, None)
+    if detected is None and not wide_search:
+        band = _detect_band(gray, area, height, prior)
+        if band is not None:
+            return band, "band"
     hough = (_detect_hough(area, gray, height, prior, wide_search=True) if wide_search
              else _detect_hough(area, gray, height, prior))
     return (hough, "hough") if hough else (detected, "prior" if detected else None)
+
+
+def _ridge_batched(gray, circles, batch=8192):
+    # cv2.remap 的输出行数须小于 SHRT_MAX，候选多时分批。
+    parts = [_ridge(gray, circles[i:i+batch]) for i in range(0, len(circles), batch)]
+    return np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+
+
+# 带鱼屏（21:9、32:9）下游戏把左上角 HUD 整体右移（实测 3440x1440 圆心右移约 40 像素，
+# 高度和半径不变），超出默认位置的容差；宽搜索区域里植被纹理多，霍夫阈值被抬高后又找不到圆。
+# 默认位置失败后先沿它所在的横带扫圆环。范围和步长都以默认半径为单位，与画面宽度无关。
+BAND_X = (-.5, 1.65)
+BAND_Y = (-.4, .4)
+BAND_R = (.94, 1.0, 1.06)
+BAND_STEP = .047      # 粗扫步长（1440p 约 5.8 像素），在模糊图上做，峰变宽后不会漏
+BAND_SEEDS = 4
+
+
+def _detect_band(gray, area, height, prior):
+    sh, sw = gray.shape
+    px, py, pr = prior
+    step = BAND_STEP * pr
+    xs = np.arange(px + BAND_X[0]*pr, px + BAND_X[1]*pr + step/2, step)
+    ys = np.arange(py + BAND_Y[0]*pr, py + BAND_Y[1]*pr + step/2, step)
+    grid = np.array(np.meshgrid(xs, ys, [pr*k for k in BAND_R], indexing="ij"),
+                    dtype=np.float32).reshape(3, -1).T
+    grid = grid[(grid[:, 0] >= grid[:, 2]) & (grid[:, 0] < sw - grid[:, 2])
+                & (grid[:, 1] >= grid[:, 2]) & (grid[:, 1] < sh - grid[:, 2])]
+    if not len(grid):
+        return None
+    blurred = cv2.GaussianBlur(gray, (0, 0), max(.8, .017*pr))
+    scores, _ = _ridge_batched(blurred, grid)
+    seeds = grid[np.argsort(scores)[-BAND_SEEDS:][::-1]]
+    fine = np.arange(-3, 4, dtype=np.float32) * (step/4)
+    radii = np.array([-2, -1, 0, 1, 2], dtype=np.float32) * (.015*pr)
+    offsets = np.array(np.meshgrid(fine, fine, radii, indexing="ij")).reshape(3, -1).T
+    nearby = (seeds[:, None] + offsets).reshape(-1, 3)
+    scores, quadrants = _ridge_batched(gray, nearby)
+    tried = []
+    for index in np.argsort(scores)[::-1]:
+        if scores[index] < 6 or quadrants[index] < 3 or len(tried) >= BAND_SEEDS:
+            break
+        candidate = nearby[index]
+        if any(np.hypot(*(candidate[:2] - t[:2])) < step for t in tried):
+            continue
+        tried.append(candidate)
+        registered = _register(gray, *map(float, candidate))
+        if (registered and plausible(*registered, height)
+                and minimap_visible(crop_roi(area, roi_bounds(*registered)))):
+            return *registered, float(scores[index])
+    return None
 
 
 def _detect_hough(area, full_gray, height, prior, *, wide_search=False):

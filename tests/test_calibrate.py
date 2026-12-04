@@ -8,7 +8,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from bsm.calibrate import crop_roi, detect_minimap, prior_circle, roi_bounds, search_size
+from bsm.calibrate import calibrate_minimap, crop_roi, detect_minimap, prior_circle, roi_bounds, search_size
 from bsm.capture import Capture, capture_roi
 from bsm import config
 from bsm.mapdata import read_image
@@ -162,6 +162,45 @@ class CalibrationTests(unittest.TestCase):
         detected = detect_minimap(area, (w, h))
         self.assertIsNotNone(detected)
         np.testing.assert_allclose(detected[:3], expected + (*shift, 0), atol=2)
+
+    def test_ultrawide_hud_shift_is_found_without_hough(self):
+        # 实测 3440x1440 圆心比 16:9 默认位置右移约 40 像素，宽搜索区域里霍夫找不到；32:9 多留余量。
+        hud = read_image(SAMPLES / "hud_topleft_2560.png")
+        for (w, h), shift in (((3440, 1440), (40, 0)), ((5120, 1440), (120, 0)),
+                              ((2560, 1440), (25, 30))):
+            frame, expected = synthetic_hud(hud, w, h, 1)
+            sw, sh = search_size(w, h)
+            area = cv2.warpAffine(frame[:sh, :sw], np.float32([[1, 0, shift[0]], [0, 1, shift[1]]]),
+                                  (sw, sh), borderValue=(12, 12, 12))
+            with self.subTest(size=(w, h), shift=shift), patch("bsm.calibrate._detect_hough") as hough:
+                circle, source = calibrate_minimap(area, (w, h))
+                hough.assert_not_called()
+                self.assertEqual(source, "band")
+                np.testing.assert_allclose(circle[:3], expected + (*shift, 0), atol=2)
+
+    def test_default_layout_skips_band_search(self):
+        frame, _ = synthetic_hud(read_image(SAMPLES / "hud_topleft_2560.png"), 2560, 1440, 1)
+        with patch("bsm.calibrate._detect_band") as band:
+            self.assertIsNotNone(detect_minimap(frame))
+            band.assert_not_called()
+
+    def test_overlay_over_search_area_is_masked_instead_of_skipping(self):
+        with patch("mss.mss"), patch("bsm.capture.load", return_value={"calibration": {}}):
+            source = Capture()
+        source.client_key = 17, 3440, 1440
+        source._grab = lambda roi: np.full((roi["height"], roi["width"], 3), 200, np.uint8)
+        # 悬浮窗放在小地图右边（屏幕坐标，客户区原点在 (100, 100)）。
+        source.overlay_rect = 540, 123, 296, 298
+        with patch("bsm.capture.calibrate_minimap", return_value=(None, None)) as calibrate:
+            source._calibrate(100, 100, 3440, 1440, "3440x1440")
+        frame = calibrate.call_args.args[0]
+        self.assertFalse(frame[23:321, 440:736].any())
+        self.assertTrue((frame[:23] == 200).all())
+        self.assertTrue((frame[:, :440] == 200).all() and (frame[:, 736:] == 200).all())
+        source.overlay_rect = 0, 0, 3440, 1440
+        with patch("bsm.capture.calibrate_minimap") as calibrate:
+            source._calibrate(100, 100, 3440, 1440, "3440x1440")
+        calibrate.assert_not_called()
 
     def test_window_offset_and_padding(self):
         self.assertEqual(capture_roi(-350, 240, 2560, 1440, (193, 165, 123)),
