@@ -440,6 +440,16 @@ class Capture:
         overlay = getattr(self, "overlay_rect", None)
         return overlay is not None and intersects_roi(overlay, (left, top, width, height), margin=0)
 
+    def _mask_overlay(self, frame, left, top):
+        """把悬浮窗所在区域涂黑；涂完若不剩多少画面则返回 False。"""
+        x, y, width, height = self.overlay_rect
+        x1, y1 = max(0, x - left), max(0, y - top)
+        x2, y2 = min(frame.shape[1], x - left + width), min(frame.shape[0], y - top + height)
+        if x1 >= x2 or y1 >= y2:
+            return True
+        frame[y1:y2, x1:x2] = 0
+        return (x2 - x1) * (y2 - y1) < .8 * frame.shape[0] * frame.shape[1]
+
     def _calibrate(self, left, top, width, height, size, *, recover=False, cloud_frame=None):
         if self.cloud:
             if self.occluded(left, top, width, height):
@@ -462,9 +472,14 @@ class Capture:
                 self.check_cache = False
                 return
         sw, sh = search_size(width, height)
-        if min(sw, sh) < 20 or self.occluded(left, top, sw, sh):
+        if min(sw, sh) < 20:
             return
         frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
+        if self.occluded(left, top, sw, sh):
+            # 悬浮窗常放在小地图右边，压到搜索区域时只涂黑它，不放弃整次校准；
+            # 它真盖住小地图时，圆环和画面校验自然通不过。
+            if not self._mask_overlay(frame, left, top):
+                return
         self.dark_client = CaptureHealth.dark(frame)
         cached = self.circle if self.check_cache and not recover else None
         detection, source = calibrate_minimap(frame, (width, height), cached,
