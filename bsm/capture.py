@@ -465,6 +465,7 @@ class Capture:
                 self.dark_client = CaptureHealth.dark(frame)
                 if minimap_visible(crop_roi(frame, roi_bounds(x, y, r))):
                     self._use_circle(size, saved, "cache")
+                    self._save_calibration(size)
                     return
         # Give each crop a search window before switching to the next recovery mode.
         mode = self.recovery_index % 3
@@ -486,6 +487,7 @@ class Capture:
         self.check_cache = False
         if detection is not None:
             self._use_circle(size, detection[:3], source)
+            self._save_calibration(size)
 
 
     def character_keys(self):

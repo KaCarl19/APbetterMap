@@ -199,6 +199,11 @@ def calibrate_minimap(client_bgr, client_size=None, cached=None, *, prefer_hough
         wide = _detect_wide(area, gray, prior, height)
         if wide is not None:
             return wide, "prior-wide"
+        # 先验完全失效时（分辨率/UI 缩放/HUD 大幅变化），在左上 HUD 区域做全域粗搜，
+        # 找到大致圆环后再回满分辨率拟合；只作为兜底，不参与每帧跟踪。
+        global_detection = _detect_global(area, gray, prior, height, width)
+        if global_detection is not None:
+            return global_detection, "global"
     if not use_hough:
         return (detected, "prior") if detected else (None, None)
     hough = (_detect_hough(area, gray, height, prior, wide_search=True) if wide_search
@@ -233,6 +238,52 @@ def _detect_wide(area, gray, prior, height):
         # 未通过圆拟合的候选只在亮脊很强时接受，避免把密集纹理当成圆环。
         if scores[index] >= 10 and minimap_visible(crop_roi(area, roi_bounds(cx, cy, radius))):
             return cx, cy, radius, float(scores[index])
+    return None
+
+
+def _detect_global(area, gray, prior, height, width):
+    """在左上 HUD 区域做全域粗搜，先验只用于限定半径和大致范围。
+
+    分辨率、UI 缩放或 HUD 布局变化时，默认先验可能偏离很远；此时先在
+    低密度网格上找亮脊圆环，再把少量高分候选回满分辨率做圆拟合与可见性
+    验证。它只在先验邻域搜索失败后调用，不参与每帧跟踪。
+    """
+    sh, sw = area.shape[:2]
+    cx, cy, radius = prior
+    x0 = max(int(.03 * width), 0)
+    x1 = min(sw, int(cx + .18 * width), int(.32 * width))
+    y0 = max(int(.02 * height), 0)
+    y1 = min(sh, int(cy + .14 * height), int(.30 * height))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    step = max(6, int(.006 * height))
+    xs = np.arange(x0, x1, step, dtype=np.float32)
+    ys = np.arange(y0, y1, step, dtype=np.float32)
+    if not len(xs) or not len(ys):
+        return None
+    radii = np.array([radius * .82, radius * .91, radius,
+                      radius * 1.09, radius * 1.18], dtype=np.float32)
+    circles = np.array([(x, y, r) for y in ys for x in xs for r in radii], dtype=np.float32)
+    scores = np.empty(len(circles), dtype=np.float32)
+    for start in range(0, len(circles), 4000):
+        scores[start:start + 4000] = _ridge(gray, circles[start:start + 4000])[0]
+    local_offsets = np.array([(dx, dy, dr) for dx in (-step/2, 0, step/2)
+                              for dy in (-step/2, 0, step/2)
+                              for dr in (-.02*radius, 0, .02*radius)], dtype=np.float32)
+    for index in np.argsort(scores)[-32:][::-1]:
+        nearby = circles[index] + local_offsets
+        local_scores = _ridge(gray, nearby)[0]
+        best_score = float(local_scores.max())
+        x, y, r = map(float, nearby[int(local_scores.argmax())])
+        if not plausible(x, y, r, height):
+            continue
+        registered = _register(gray, x, y, r)
+        if registered and plausible(*registered, height) and minimap_visible(
+                crop_roi(area, roi_bounds(*registered))):
+            return (*registered, best_score)
+        # 未通过圆拟合的候选只在亮脊很强时接受，避免把密集纹理当成圆环。
+        if best_score >= 10 and minimap_visible(crop_roi(area, roi_bounds(x, y, r))):
+            return x, y, r, best_score
     return None
 
 

@@ -19,7 +19,7 @@ from bsm import capture as capture_api
 from bsm.capture import Capture, configure_process
 from bsm.calibrate import prior_circle, prior_distance
 from bsm.config import load, setup_logging
-from bsm.heading import estimate_heading
+from bsm.heading import HeadingSmoother, estimate_heading
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
 from bsm import special_kibo
 from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
@@ -402,6 +402,7 @@ class LiveWorker:
         next_kibo_sample = 0
         kibo_enabled = None
         capture_health = capture_api.CaptureHealth()
+        heading_smoother = HeadingSmoother()
         while not self.stop.is_set():
             refreshed = self.reload_requested()
             if refreshed:
@@ -593,7 +594,7 @@ class LiveWorker:
                  "region_choice": region or "auto", "searched_scope": scope or "auto",
                  "loaded_regions": list(matcher.levels), "search_outcomes": tuple(outcomes)})
             located = frame is not None and fix is not None and state == "已定位"
-            heading = estimate_heading(frame) if located else None
+            heading = heading_smoother.update(estimate_heading(frame)) if located else None
             elapsed = (perf_counter()-start)*1000
             fps = 1/(start-last_time) if last_time is not None else 0
             last_time = start
