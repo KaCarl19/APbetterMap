@@ -334,6 +334,10 @@ class Capture:
     def __init__(self):
         import mss
         self.screen_factory = mss.mss
+        self.wgc_mode = os.environ.get("APBETTERMAP_CAPTURE", "mss").lower() == "wgc"
+        self._wgc = None
+        self._wgc_client = None
+        logging.info("抓屏后端: %s", "WGC" if self.wgc_mode else "MSS")
         self.screen = None
         self.retry_screen_at = 0
         self.screen_backoff = .5
@@ -359,7 +363,14 @@ class Capture:
         self._window_snapshot = (None, None, None)
         self.calibration = load()["calibration"]
 
+    def _close_wgc(self):
+        source = getattr(self, "_wgc", None)
+        self._wgc = None
+        if source is not None:
+            source.close()
+
     def close(self):
+        self._close_wgc()
         if self.screen is not None:
             try:
                 self.screen.close()
@@ -433,9 +444,22 @@ class Capture:
             self.logged_calibration = size, source, circle
 
     def _grab(self, roi):
-        return np.asarray(self.screen.grab(roi))[:, :, :3].copy()
+        if not getattr(self, "wgc_mode", False):
+            return np.asarray(self.screen.grab(roi))[:, :, :3].copy()
+        from mss.exception import ScreenShotError
+        from .wgc import WindowCapture
+        try:
+            if self._wgc is None or self._wgc.hwnd != self.hwnd or self._wgc.closed:
+                self._close_wgc()
+                self._wgc = WindowCapture(self.hwnd)
+            return self._wgc.grab(self._wgc_client, roi)
+        except Exception as exc:
+            logging.warning("WGC 抓屏失败: %s", exc)
+            raise ScreenShotError(str(exc)) from exc
 
     def occluded(self, left, top, width, height):
+        if getattr(self, "wgc_mode", False):
+            return False
         from .overlay import intersects_roi
         overlay = getattr(self, "overlay_rect", None)
         return overlay is not None and intersects_roi(overlay, (left, top, width, height), margin=0)
@@ -456,17 +480,15 @@ class Capture:
         mode = self.recovery_index % 3
         if recover:
             self.recovery_index += 1
-            if mode == 1:
-                self.circle = None
-                self.circle_source = "default"
-                self.check_cache = False
-                return
         sw, sh = search_size(width, height)
         if min(sw, sh) < 20 or self.occluded(left, top, sw, sh):
             return
         frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
         self.dark_client = CaptureHealth.dark(frame)
-        cached = self.circle if self.check_cache and not recover else None
+        verified = self.circle is not None and self.calibration.get(size) == list(self.circle)
+        cached = self.circle if self.check_cache or (recover and verified) else None
+        # A verified crop is preferred during HUD interruptions. Try other
+        # geometries only if the ring at the existing crop cannot be found.
         detection, source = calibrate_minimap(frame, (width, height), cached,
                                               prefer_hough=recover and mode == 0)
         self.check_cache = False
@@ -506,7 +528,7 @@ class Capture:
         if now < self.retry_screen_at:
             return None, "抓屏失败"
         try:
-            if self.screen is None:
+            if not getattr(self, "wgc_mode", False) and self.screen is None:
                 self.screen = self.screen_factory()
             result = self._grab_window(now, calibrating, defer_recovery)
         except ScreenShotError:
@@ -535,6 +557,7 @@ class Capture:
         self.is_foreground = self.foreground_now()
         client = window_client(self.hwnd)
         if client is None:
+            self._close_wgc()
             self.fullscreen = False
             self.dark_client = False
             if isinstance(preference, GameWindowPreference):
@@ -542,6 +565,7 @@ class Capture:
             self.client_key = None
             self._window_snapshot = (self.hwnd, None, None)
             return None, "未找到游戏"
+        self._wgc_client = client
         left, top, width, height = client
         monitor = monitor_from_window(self.hwnd, 2) if sys.platform == "win32" else None
         self.fullscreen = False
@@ -580,7 +604,7 @@ class Capture:
                     if not self.check_cache:
                         self._use_circle(size, self.circle, "cache")
         cloud_frame = None
-        if (cloud and self.circle is not None and self.is_foreground
+        if (cloud and self.circle is not None and (self.is_foreground or getattr(self, "wgc_mode", False))
                 and now >= getattr(self, "next_viewport_check", 0)
                 and not self.occluded(*client)):
             self.next_viewport_check = now + 2
@@ -602,7 +626,7 @@ class Capture:
             calibrate = not defer_recovery or self.recovery_index > 0 or now >= recovery_due + 4
         else:
             calibrate = self.circle is None or self.check_cache
-        if now >= self.next_calibration and calibrate and self.is_foreground:
+        if now >= self.next_calibration and calibrate and (self.is_foreground or getattr(self, "wgc_mode", False)):
             self.next_calibration = now + (5 if recover else 3)
             calibrating()
             if cloud_frame is None:
@@ -625,7 +649,7 @@ class Capture:
         if not roi["width"] or not roi["height"]:
             return pad_roi(np.zeros((0, 0, 3), dtype=np.uint8), padding), None
         center = w.POINT(roi["left"] + roi["width"]//2, roi["top"] + roi["height"]//2)
-        if ancestor(window_from_point(center), 2) != self.hwnd:
+        if not getattr(self, "wgc_mode", False) and ancestor(window_from_point(center), 2) != self.hwnd:
             return None, "小地图不可见"
         frame = self._grab(roi)
         self.dark_client = CaptureHealth.dark(frame)

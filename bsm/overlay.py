@@ -104,6 +104,16 @@ def short_tracker_status(text):
     return (head or text)[:STATUS_TEXT_LIMIT]
 
 
+def cached_view_offset(anchor, center, zoom, padding):
+    if anchor is None or center is None:
+        return (padding, padding) if anchor is center else None
+    x = padding + round((center[0] - anchor[0]) * zoom)
+    y = padding + round((center[1] - anchor[1]) * zoom)
+    if 0 <= x <= 2 * padding and 0 <= y <= 2 * padding:
+        return x, y
+    return None
+
+
 class OverlayWindow:
     def __init__(self, master, settings, changed):
         self.master, self.settings, self.changed = master, settings, changed
@@ -129,6 +139,9 @@ class OverlayWindow:
         self.last_fix = None
         self.draw_key = self.crop_key = self.chrome_key = None
         self.next_draw = 0
+        self.refresh_hz = 60.0
+        self.cache_center = None
+        self.draw_stale = None
         self.toast = None
         self.hotkey_hint_until = 0
         self.shown_game = None
@@ -287,7 +300,7 @@ class OverlayWindow:
     def update(self, now, snapshot, fix, heading, maps, pins, revision):
         hwnd, previous_client, roi = snapshot
         if fix:
-            self.last_fix = (fix.region, (fix.x, fix.y), None if heading is None else round(heading/5) % 72)
+            self.last_fix = (fix.region, (fix.x, fix.y), None if heading is None else round(heading/2) % 180)
         if self.editing and now-self.last_input >= 60:
             self.set_editing(False, now)
         self.client = capture.window_client(hwnd) if hwnd and self.settings["enabled"] else None
@@ -439,40 +452,47 @@ class OverlayWindow:
         coverage_version, cells = self.coverage(region)
         spawn_version, spawn = self.spawn(region)
         borders, _, outer = self.region_layers()
-        crop_key = (region, center, zoom, width, height, id(data), revision, C.name,
+        crop_key = (region, zoom, width, height, id(data), revision, C.name,
                     coverage_version, spawn_version, borders, outer)
-        key = crop_key, heading, stale
-        if key == self.draw_key or now < self.next_draw:
+        pad = 64
+        offset = cached_view_offset(self.cache_center, center, zoom, pad)
+        key = crop_key, center, heading, stale
+        if key == self.draw_key or (now < self.next_draw and stale == self.draw_stale):
             return
-        if crop_key != self.crop_key:
-            self.base = Image.new("RGBA", (width, height), C.CANVAS)
-            if data is not None:
-                crop = viewport_image(data, center, zoom, width, height, cells, C.name, region=region,
+        if crop_key != self.crop_key or offset is None:
+            bw, bh = width + 2 * pad, height + 2 * pad
+            self.base = Image.new("RGBA", (bw, bh), C.CANVAS)
+            if data is not None and center is not None:
+                crop = viewport_image(data, center, zoom, bw, bh, cells, C.name, region=region,
                                       region_layers=(borders, False, outer), spawn=spawn, spawn_cache=self.spawn_cache)
                 if crop:
                     image, x, y = crop
                     self.base.paste(image, (x, y))
                 self.preset_viewport.composite(self.base, self.presets(region), center, zoom)
-                draw_lines(self.base, self.lines(region), center, zoom, width, height)
+                draw_lines(self.base, self.lines(region), center, zoom, bw, bh)
                 painter = ImageDraw.Draw(self.base)
                 for entry in self.catches(region):
-                    x, y = screen_point(entry["x"], entry["y"], center, zoom, width, height)
+                    x, y = screen_point(entry["x"], entry["y"], center, zoom, bw, bh)
                     painter.polygon(((x, y-6), (x+6, y), (x, y+6), (x-6, y)),
                                     fill=C.ACCENT, outline=C.CANVAS)
-                points, done = pins(region, center, zoom, width, height)
+                points, done = pins(region, center, zoom, bw, bh)
                 style = self.pin_style()
                 for p in points:
-                    x, y = screen_point(p.x, p.y, center, zoom, width, height)
+                    x, y = screen_point(p.x, p.y, center, zoom, bw, bh)
                     icon = pin(p.category, p.id in done, style)
                     self.base.alpha_composite(icon, (round(x-icon.width/2), round(y-icon.height/2)))
             self.crop_key = crop_key
-        image = self.base.copy()
+            self.cache_center = center
+            offset = pad, pad
+        x, y = offset
+        image = self.base.crop((x, y, x + width, y + height))
         if center is not None:
-            marker = player_marker(heading)
+            marker = player_marker(heading, 2)
             image.alpha_composite(marker, ((width-marker.width)//2, (height-marker.height)//2))
         if stale and center is not None:
             image = Image.blend(image, Image.new("RGBA", image.size, C.CANVAS), .5)
         self.photo = ImageTk.PhotoImage(image, master=self.window)
         self.canvas.itemconfigure(self.map_item, image=self.photo)
         self.draw_key = key
-        self.next_draw = now+.2
+        self.draw_stale = stale
+        self.next_draw = now + 1 / self.refresh_hz

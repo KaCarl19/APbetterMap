@@ -485,9 +485,9 @@ def _player_base():
     return image.resize((size, size), Image.Resampling.LANCZOS)
 
 
-@lru_cache(maxsize=72)
-def player_marker(heading_step):
-    """heading_step = 朝向/5° 取整；None 表示没有朝向，画圆点。"""
+@lru_cache(maxsize=256)
+def player_marker(heading_step, degrees_per_step=5):
+    """None 表示没有朝向，画圆点。"""
     if heading_step is None:
         k, size = 4, 64
         big = size * k
@@ -499,4 +499,4 @@ def player_marker(heading_step):
         ImageDraw.Draw(image).ellipse((c-8*k, c-8*k, c+8*k, c+8*k), fill="#F2C46D",
                                       outline="#FFF6E0", width=int(2.5*k))
         return image.resize((size, size), Image.Resampling.LANCZOS)
-    return _player_base().rotate(-heading_step*5, resample=Image.Resampling.BICUBIC)
+    return _player_base().rotate(-heading_step*degrees_per_step, resample=Image.Resampling.BICUBIC)
