@@ -76,7 +76,7 @@ def defaults():
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
             # 玩家自己在地图上画的线（跟跑路线）：{区域: [{"id", "color", "points": [[x, y], ...]}]}
-            "drawings": {}, "shown_presets": {}}
+            "drawings": {}, "show_drawings": {}, "shown_presets": {}}
 
 
 def _number(value):
@@ -546,6 +546,10 @@ def sanitize(raw):
         target["done_hotkey"] = combo if combo != target["hotkey"] else (
             DEFAULT_OVERLAY_KEY if target["hotkey"] == DEFAULT_DONE_KEY else DEFAULT_DONE_KEY)
     data["drawings"] = _clean_drawings(raw.get("drawings"))
+    visibility = raw.get("show_drawings")
+    if isinstance(visibility, dict):
+        data["show_drawings"] = {region: visible for region, visible in visibility.items()
+                                 if region in REGIONS and isinstance(visible, bool)}
     shown = raw.get("shown_presets")
     if isinstance(shown, dict):
         data["shown_presets"] = {
