@@ -292,8 +292,15 @@ def visibility_quadrants(frame):
     return tuple(map(float, quadrants))
 
 
-def minimap_visible(frame):
-    return sum(value >= .35 for value in visibility_quadrants(frame)) >= 3
+def minimap_visible(frame, tolerant=False):
+    quadrants = visibility_quadrants(frame)
+    strong = sum(value >= .35 for value in quadrants)
+    if tolerant:
+        # 游戏在部分交互点会把 "Esc" 提示压在圆环左侧，约占 1~2 个象限；
+        # 只要仍有足够多的圆周被检测到，就认为小地图可见，避免追踪被误判丢失。
+        supported = sum(value >= .25 for value in quadrants)
+        return strong >= 2 or (supported >= 3 and sum(quadrants) >= 1.2)
+    return strong >= 3
 
 
 class Tracker:
@@ -309,6 +316,7 @@ class Tracker:
         # Provisional fixes keep global search active until it confirms a fix.
         self.provisional = False
         self.visible = None
+        self.visible_misses = 0
         self.fogged = False
         self.last_search_s = self.candidate_search_s = 0
         self.search_outcome = None
@@ -487,7 +495,16 @@ class Tracker:
 
     def step(self, frame, now):
         self.prepared_frame, self.prepared_clean = frame, None
-        visible = frame is not None and minimap_visible(frame)
+        # 背景过亮时单帧亮脊检测会漏判；连续两帧都不可见才真正判丢失。
+        if frame is None:
+            visible = False
+            self.visible_misses = 0
+        elif minimap_visible(frame, tolerant=True):
+            visible = True
+            self.visible_misses = 0
+        else:
+            self.visible_misses += 1
+            visible = bool(self.visible) and self.visible_misses < 2
         if visible != self.visible:
             if not visible or self.visible is not None:
                 self.lose(preserve_global=False)

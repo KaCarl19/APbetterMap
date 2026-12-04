@@ -19,7 +19,7 @@ from bsm import capture as capture_api
 from bsm.capture import Capture, configure_process
 from bsm.calibrate import prior_circle, prior_distance
 from bsm.config import load, setup_logging
-from bsm.heading import estimate_heading
+from bsm.heading import HeadingSmoother, estimate_heading
 from bsm.kibo_catch import CatchMonitor, WinOcr, analyze_catch_frame
 from bsm import special_kibo
 from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
@@ -402,6 +402,7 @@ class LiveWorker:
         next_kibo_sample = 0
         kibo_enabled = None
         capture_health = capture_api.CaptureHealth()
+        heading_smoother = HeadingSmoother()
         while not self.stop.is_set():
             refreshed = self.reload_requested()
             if refreshed:
@@ -518,11 +519,10 @@ class LiveWorker:
                 except Exception:
                     self.special_kibo_failed = True
                     logging.exception("特殊奇波提醒出错")
-            was_visible = tracker.visible
-            was_matchable = tracker.matchable
             fix, state, _ = tracker.step(frame, start)
-            if (tracker.visible != was_visible or tracker.matchable != was_matchable
-                    or (pending and fix and not tracker.provisional)):
+            # 可见性会在亮背景/雾区边缘单帧抖动；它不应作废已经发出的全图搜索。
+            # 校准、区域、窗口或确认定位变化才推进 epoch，结果仍会用当前帧校验。
+            if pending and fix and not tracker.provisional:
                 epoch += 1
             if pending and pending[0].done():
                 future, request_epoch, sample_time, result_scope = pending
@@ -594,7 +594,7 @@ class LiveWorker:
                  "region_choice": region or "auto", "searched_scope": scope or "auto",
                  "loaded_regions": list(matcher.levels), "search_outcomes": tuple(outcomes)})
             located = frame is not None and fix is not None and state == "已定位"
-            heading = estimate_heading(frame) if located else None
+            heading = heading_smoother.update(estimate_heading(frame)) if located else None
             elapsed = (perf_counter()-start)*1000
             fps = 1/(start-last_time) if last_time is not None else 0
             last_time = start
