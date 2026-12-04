@@ -193,11 +193,47 @@ def calibrate_minimap(client_bgr, client_size=None, cached=None, *, prefer_hough
         return (*cached, 0.), "cache"
     if detected is not None and not prefer_hough:
         return detected, "prior"
+    if detected is None or prefer_hough:
+        # 游戏更新/带鱼屏下 HUD 位置可能偏离默认先验数十像素，
+        # 霍夫又容易被密集纹理拖垮；先在先验邻域内直接搜亮脊。
+        wide = _detect_wide(area, gray, prior, height)
+        if wide is not None:
+            return wide, "prior-wide"
     if not use_hough:
         return (detected, "prior") if detected else (None, None)
     hough = (_detect_hough(area, gray, height, prior, wide_search=True) if wide_search
              else _detect_hough(area, gray, height, prior))
     return (hough, "hough") if hough else (detected, "prior" if detected else None)
+
+
+def _detect_wide(area, gray, prior, height):
+    """在先验附近按固定步长搜索圆环，容忍 HUD 位置偏移（实测 3440x1440 时 x 偏 40 像素）。"""
+    cx, cy, radius = prior
+    xs = np.arange(cx - .06*height, cx + .06*height + 1e-3, .008*height, dtype=np.float32)
+    ys = np.arange(cy - .04*height, cy + .04*height + 1e-3, .008*height, dtype=np.float32)
+    radii = np.array([radius * .975, radius, radius * 1.025], dtype=np.float32)
+    circles = np.array([(x, y, r) for y in ys for x in xs for r in radii], dtype=np.float32)
+    scores = np.empty(len(circles), dtype=np.float32)
+    for start in range(0, len(circles), 4000):
+        scores[start:start+4000] = _ridge(gray, circles[start:start+4000])[0]
+    coarse = circles[int(scores.argmax())]
+    offsets = np.array([(x, y, r) for x in (-6, -4, -2, 0, 2, 4, 6)
+                        for y in (-6, -4, -2, 0, 2, 4, 6) for r in (-2, -1, 0, 1, 2)],
+                       dtype=np.float32)
+    nearby = coarse + offsets * (height / 1440.)
+    scores, _ = _ridge(gray, nearby)
+    for index in np.argsort(scores)[-8:][::-1]:
+        cx, cy, radius = map(float, nearby[index])
+        if not plausible(cx, cy, radius, height):
+            continue
+        registered = _register(gray, cx, cy, radius)
+        if registered and plausible(*registered, height) and minimap_visible(
+                crop_roi(area, roi_bounds(*registered))):
+            return (*registered, float(scores[index]))
+        # 未通过圆拟合的候选只在亮脊很强时接受，避免把密集纹理当成圆环。
+        if scores[index] >= 10 and minimap_visible(crop_roi(area, roi_bounds(cx, cy, radius))):
+            return cx, cy, radius, float(scores[index])
+    return None
 
 
 def _detect_hough(area, full_gray, height, prior, *, wide_search=False):

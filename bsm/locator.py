@@ -309,6 +309,7 @@ class Tracker:
         # Provisional fixes keep global search active until it confirms a fix.
         self.provisional = False
         self.visible = None
+        self.visible_misses = 0
         self.fogged = False
         self.last_search_s = self.candidate_search_s = 0
         self.search_outcome = None
@@ -487,7 +488,16 @@ class Tracker:
 
     def step(self, frame, now):
         self.prepared_frame, self.prepared_clean = frame, None
-        visible = frame is not None and minimap_visible(frame)
+        # 背景过亮时单帧亮脊检测会漏判；连续两帧都不可见才真正判丢失。
+        if frame is None:
+            visible = False
+            self.visible_misses = 0
+        elif minimap_visible(frame):
+            visible = True
+            self.visible_misses = 0
+        else:
+            self.visible_misses += 1
+            visible = bool(self.visible) and self.visible_misses < 2
         if visible != self.visible:
             if not visible or self.visible is not None:
                 self.lose(preserve_global=False)
