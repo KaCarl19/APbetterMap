@@ -518,11 +518,10 @@ class LiveWorker:
                 except Exception:
                     self.special_kibo_failed = True
                     logging.exception("特殊奇波提醒出错")
-            was_visible = tracker.visible
-            was_matchable = tracker.matchable
             fix, state, _ = tracker.step(frame, start)
-            if (tracker.visible != was_visible or tracker.matchable != was_matchable
-                    or (pending and fix and not tracker.provisional)):
+            # 可见性会在亮背景/雾区边缘单帧抖动；它不应作废已经发出的全图搜索。
+            # 校准、区域、窗口或确认定位变化才推进 epoch，结果仍会用当前帧校验。
+            if pending and fix and not tracker.provisional:
                 epoch += 1
             if pending and pending[0].done():
                 future, request_epoch, sample_time, result_scope = pending

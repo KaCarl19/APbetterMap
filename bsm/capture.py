@@ -452,6 +452,20 @@ class Capture:
                 self._use_circle(size, detection[:3], source)
             self.client_key = (*self.client_key[:6], self.viewport)
             return
+        # 运行时丢失校准后，先验证并复用已保存的校准；它通常仍然有效，
+        # 可以避免回落到偏移的默认先验，也避免在雾区/亮背景下反复重搜。
+        saved = self.calibration.get(size)
+        if (self.circle is None and isinstance(saved, list) and len(saved) == 3
+                and all(type(value) in (int, float) and math.isfinite(value) for value in saved)):
+            x, y, r = saved
+            sw, sh = search_size(width, height)
+            if (plausible(x, y, r, height) and r <= x < width-r and r <= y < height-r
+                    and min(sw, sh) >= 20 and not self.occluded(left, top, sw, sh)):
+                frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
+                self.dark_client = CaptureHealth.dark(frame)
+                if minimap_visible(crop_roi(frame, roi_bounds(x, y, r))):
+                    self._use_circle(size, saved, "cache")
+                    return
         # Give each crop a search window before switching to the next recovery mode.
         mode = self.recovery_index % 3
         if recover:
