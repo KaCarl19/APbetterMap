@@ -1,0 +1,27 @@
+{
+  "app": "APbetterMap",
+  "kind": "route",
+  "version": 2,
+  "region": "fls",
+  "name": "每日偷蛋路线",
+  "author": "素素地图",
+  "source": "https://lsxy.ffsusu.com/",
+  "description": "1 个目标点，1 段。按素素内置顺序连接，传送处另起一段，包含挑战终点。传送起点：执言者祭坛·简易节点。来源：素素地图（https://lsxy.ffsusu.com/）；© 素素地图及相关权利人。CC BY-NC 4.0：https://creativecommons.org/licenses/by-nc/4.0/；仅限非商业使用。已转换格式和坐标，挑战入口至终点由虚线改为实线。资料按原样提供，不保证准确或完整；不代表原作者或游戏官方认可。游戏原文等第三方内容的权利不因本次转换而改变。再传播须保留来源、版权、许可、免责说明、原页面链接和修改说明。",
+  "strokes": [
+    {
+      "id": "susu-fls-eggThief-001",
+      "color": "#7fb8ff",
+      "label": "1",
+      "points": [
+        [
+          4346.69,
+          2482.64
+        ],
+        [
+          3830.02,
+          2628.21
+        ]
+      ]
+    }
+  ]
+}

@@ -142,7 +142,7 @@ class MapWindow:
         self.special_kibo_until = 0
         self.overlay = OverlayWindow(root, self.store.data["overlay"], self.overlay_changed)
         self.overlay.presets = self.shown_presets
-        self.overlay.lines = lambda region: self.store.data["drawings"].get(region, ())
+        self.overlay.lines = self.shown_drawings
         self.overlay.coverage = self.explore_view
         self.overlay.spawn = self.spawn_view
         self.overlay.catches = self.visible_catches
@@ -611,6 +611,8 @@ class MapWindow:
         ttk.Label(tab, text="我的路线", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
         self.my_routes_info = ttk.Label(tab, style="Muted.TLabel", wraplength=px(250))
         self.my_routes_info.pack(anchor="w", pady=(0, 4))
+        self.my_routes_show = Pill(tab, self.toggle_drawings, "显示我的路线", compact=True)
+        self.my_routes_show.pack(anchor="w", pady=(0, 4))
         for buttons in (((self.toggle_draw_mode, "画线 / 编辑"), (self.import_route, "导入路线"),
                          (self.export_route, "导出路线")),
                         ((self.copy_route_share_code, "复制分享码"), (self.paste_route_share_code, "粘贴分享码"))):
@@ -653,9 +655,23 @@ class MapWindow:
 
     def refresh_routes_ui(self):
         count = len(self.store.data["drawings"].get(self.region, ()))
+        visible = self.store.data.get("show_drawings", {}).get(self.region, False)
         self.my_routes_info.configure(
-            text=f"本图 {count} 条" if count else "本图还没有路线")
+            text=f"本图 {count} 条 · {'已显示' if visible else '已隐藏'}" if count else "本图还没有路线")
+        self.my_routes_show.update_label("显示我的路线", visible)
         self.refresh_preset_rows()
+
+    def shown_drawings(self, region):
+        if not self.store.data.get("show_drawings", {}).get(region, False):
+            return ()
+        return self.store.data["drawings"].get(region, ())
+
+    def toggle_drawings(self):
+        visibility = self.store.data.setdefault("show_drawings", {})
+        visible = visibility[self.region] = not visibility.get(self.region, False)
+        if not visible and getattr(self, "draw_mode", None):
+            self.set_draw_mode(None)
+        self.drawings_changed()
 
     def shown_presets(self, region):
         return shown_route_presets(getattr(self, "route_presets", {}), self.store.data, region)
@@ -722,6 +738,7 @@ class MapWindow:
         added = copy_preset_strokes(current, preset)
         if added:
             current.extend(added)
+            self.store.data.setdefault("show_drawings", {})[region] = True
             self.remember_drawing(("import", region, {region: {stroke["id"] for stroke in added}}))
             self.drawings_changed()
         notice = f"已复制 {len(added)} 条"
@@ -2111,6 +2128,8 @@ class MapWindow:
             self.trail.clear()
             self.cancel_marker()
             self.select_point(None)
+            if getattr(self, "draw_mode", None):
+                self.set_draw_mode(self.draw_mode)
             self.refresh_extras()
 
     # 夏露露村是建筑密集的小村子，同样缩放下显得太小；第一次进入时默认放大一些。
@@ -3070,7 +3089,7 @@ class MapWindow:
                 break
             self.apply_lan_sweep_action(item)
         show_spawn = self.store.data["show_spawn_range"]
-        drawings = {region: tuple(strokes) for region, strokes in self.store.data.get("drawings", {}).items()}
+        drawings = {region: tuple(self.shown_drawings(region)) for region in REGIONS}
         key = (self.lan, self.sweep.version, C.name, tuple(self.pois.items()),
                show_spawn, self.spawn_revision, drawings)
         if key == self.sweep_lan_key:
@@ -3988,6 +4007,7 @@ class MapWindow:
             duplicates += skipped
             if added:
                 self.drawings(region).extend(added)
+                self.store.data.setdefault("show_drawings", {})[region] = True
                 batch[region] = {stroke["id"] for stroke in added}
                 count += len(added)
         if batch:
@@ -4157,6 +4177,9 @@ class MapWindow:
         self.draw_button.update_label("✏ 画线中" if mode else "✏ 画线", bool(mode))
         self.route_draw_button.update_label("画线 / 编辑", bool(mode))
         if mode:
+            if not self.store.data.get("show_drawings", {}).get(self.region, False):
+                self.store.data.setdefault("show_drawings", {})[self.region] = True
+                self.drawings_changed()
             self.hide_tooltip()
             self.build_draw_palette()
             self.draw_palette.place(x=10, y=10)
@@ -4358,6 +4381,7 @@ class MapWindow:
             self.refresh_routes_ui()
         self.drawings_dirty = True
         self.route_geometry = None
+        self.sweep_lan_key = None
         self.overlay_revision += 1
         self.schedule_save()
         self.request_draw()
@@ -4398,7 +4422,7 @@ class MapWindow:
         bounds_cache = getattr(self, "route_bounds", None)
         if self.drawings_dirty or not bounds_cache or bounds_cache[0] != self.region:
             bounds = []
-            for stroke in self.drawings():
+            for stroke in self.shown_drawings(self.region):
                 points = stroke.get("points", ())
                 if len(points) >= 2:
                     xs, ys = zip(*points)

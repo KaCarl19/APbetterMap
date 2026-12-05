@@ -147,7 +147,8 @@ class Round49Tests(unittest.TestCase):
         window.sweep = SweepTracker()
         stroke = dict(color="#ff00ff", points=[[0, 0], [100, 100]])
         preset = dict(strokes=[stroke])
-        window.store = SimpleNamespace(data={"drawings": {"xysg": [stroke]}, "show_spawn_range": False})
+        window.store = SimpleNamespace(data={"drawings": {"xysg": [stroke]},
+                                             "show_drawings": {"xysg": True}, "show_spawn_range": False})
         window.shown_presets = Mock(return_value=[preset])
         window.pois, window.source_pois = {}, {}
         window.sweep_lan_key, window.spawn_revision = None, 0
