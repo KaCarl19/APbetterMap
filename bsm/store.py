@@ -72,11 +72,18 @@ def defaults():
             "collapsed": False, "hide_done": False, "theme": "dark", "game_icons": True,
             "lan": {"enabled": False, "port": 8765}, "overlay": overlay_defaults(),
             "main_topmost": False, "main_opacity": MAIN_OPACITY_MAX, "game_window": None,
+            "dismissed_announcement_version": "",
             "sweep": sweep_defaults(), "explore_day": "", "explored": {},
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
             # 玩家自己在地图上画的线（跟跑路线）：{区域: [{"id", "color", "points": [[x, y], ...]}]}
-            "drawings": {}, "show_drawings": {}, "shown_presets": {}}
+            "drawings": {}, "shown_presets": {},
+            # 玩家保存的路线：{区域: [{"id", "name", "region", "created", "strokes"}]}；shown_saved 记录哪些叠加显示
+            "saved_routes": {}, "shown_saved": {},
+            # 自定义提示音：空 = 系统默认提示音；否则是 data/sounds 里的 WAV 文件名
+            "alert_sound": "",
+            # 新手提示看完或跳过后不再自动弹出
+            "onboarding_done": False}
 
 
 def _number(value):
@@ -477,12 +484,194 @@ def _clean_sweep(raw):
     return result
 
 
+SAVED_ROUTE_LIMIT = 50
+SAVED_NAME_LIMIT = 40
+ALERT_SOUND_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}\.wav")
+
+
+def clean_saved_name(value):
+    return " ".join(_route_text(value, SAVED_NAME_LIMIT * 2).split())[:SAVED_NAME_LIMIT]
+
+
+def _clean_saved_routes(raw):
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for region, entries in raw.items():
+        if region not in REGIONS or not isinstance(entries, list):
+            continue
+        kept, seen = [], set()
+        for entry in entries[:SAVED_ROUTE_LIMIT]:
+            if not isinstance(entry, dict):
+                continue
+            route_id, name = entry.get("id"), clean_saved_name(entry.get("name"))
+            if (not isinstance(route_id, str) or not re.fullmatch(r"[0-9a-f]{32}", route_id)
+                    or route_id in seen or not name):
+                continue
+            strokes = _clean_drawings({region: entry.get("strokes")}).get(region, [])
+            if not strokes:
+                continue
+            created = entry.get("created") if isinstance(entry.get("created"), str) else ""
+            seen.add(route_id)
+            kept.append({"id": route_id, "name": name, "region": region,
+                         "created": created[:32], "strokes": strokes[:MAX_STROKES]})
+        if kept:
+            result[region] = kept
+    return result
+
+
+def save_route_snapshot(data, region, name, strokes):
+    """把本图当前路线另存为一条命名路线；返回新条目。超过上限抛 ValueError。"""
+    name = clean_saved_name(name)
+    if not name:
+        raise ValueError("名称不能为空")
+    if not strokes:
+        raise ValueError("本图没有可保存的路线")
+    saved = data["saved_routes"].setdefault(region, [])
+    if len(saved) >= SAVED_ROUTE_LIMIT:
+        raise ValueError(f"本图已保存 {SAVED_ROUTE_LIMIT} 条路线，请先删除一些")
+    entry = {"id": uuid.uuid4().hex, "name": name, "region": region,
+             "created": datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M"),
+             "strokes": [dict(stroke, points=[list(pt) for pt in stroke["points"]]) for stroke in strokes]}
+    saved.append(entry)
+    return entry
+
+
+def shown_saved_routes(data, region):
+    shown = set(data.get("shown_saved", {}).get(region, ()))
+    return tuple(entry for entry in data.get("saved_routes", {}).get(region, ()) if entry["id"] in shown)
+
+
+def toggle_saved_route(data, region, route_id):
+    visible = data["shown_saved"].setdefault(region, [])
+    if route_id in visible:
+        visible.remove(route_id)
+    else:
+        visible.append(route_id)
+
+
+def delete_saved_route(data, region, route_id):
+    """删除并返回 (位置, 条目, 是否原本显示)；找不到返回 None。"""
+    saved = data["saved_routes"].get(region, [])
+    for index, entry in enumerate(saved):
+        if entry["id"] == route_id:
+            saved.pop(index)
+            visible = data["shown_saved"].get(region, [])
+            was_shown = route_id in visible
+            if was_shown:
+                visible.remove(route_id)
+            return index, entry, was_shown
+    return None
+
+
+# —— 自定义标记分享（分享码 / 文件） ——
+MARKER_PREFIX = "APBM1:"
+MARKER_KIND = "APbetterMap-markers"
+MARKER_EXTENSION = ".apbmarks.json"
+MARKER_SHARE_LIMIT = 950
+MARKER_FILE_LIMIT = 1024 * 1024
+MARKER_IMPORT_LIMIT = 500
+MARKER_NAME_LIMIT = 60
+
+
+def _marker_payload(region, markers, rounded=False):
+    if region not in REGIONS:
+        raise ValueError("地图无效")
+    items = []
+    for marker in markers:
+        x, y = marker["x"], marker["y"]
+        items.append({"name": marker["name"][:MARKER_NAME_LIMIT],
+                      "x": round(x) if rounded else x, "y": round(y) if rounded else y})
+    return {"app": ROUTE_APP, "kind": MARKER_KIND, "version": 1, "region": region, "markers": items}
+
+
+def validate_markers(raw):
+    """校验标记分享数据，返回 (区域, [{"name", "x", "y"}])。"""
+    if (not isinstance(raw, dict) or raw.get("kind") != MARKER_KIND or raw.get("version") != 1
+            or raw.get("region") not in REGIONS or not isinstance(raw.get("markers"), list)):
+        raise ValueError("标记文件的格式或版本不支持")
+    if len(raw["markers"]) > MARKER_IMPORT_LIMIT:
+        raise ValueError(f"标记超过 {MARKER_IMPORT_LIMIT} 个")
+    markers = []
+    for item in raw["markers"]:
+        if not isinstance(item, dict):
+            raise ValueError("标记格式不正确")
+        name = " ".join(_route_text(item.get("name"), MARKER_NAME_LIMIT * 2).split())[:MARKER_NAME_LIMIT]
+        x, y = item.get("x"), item.get("y")
+        if not name or not _number(x) or not _number(y) or not (0 <= x <= SIZE and 0 <= y <= SIZE):
+            raise ValueError("标记名称或坐标无效")
+        markers.append({"name": name, "x": float(x), "y": float(y)})
+    return raw["region"], markers
+
+
+def encode_marker_code(region, markers):
+    if not markers:
+        raise ValueError("本图没有自定义标记")
+    content = _route_json(_marker_payload(region, markers, rounded=True))
+    code = MARKER_PREFIX + base64.urlsafe_b64encode(zlib.compress(content, level=9)).decode("ascii").rstrip("=")
+    if len(code) > MARKER_SHARE_LIMIT:
+        raise ValueError("标记太多，分享码放不下，请用「导出标记」分享文件")
+    return code
+
+
+def decode_marker_code(text):
+    code = (text or "").strip()
+    try:
+        if len(code) > MARKER_SHARE_LIMIT or not code.startswith(MARKER_PREFIX):
+            raise ValueError
+        token = code[len(MARKER_PREFIX):]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+            raise ValueError
+        decoder = zlib.decompressobj()
+        content = decoder.decompress(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)),
+                                     MARKER_FILE_LIMIT + 1)
+        if len(content) > MARKER_FILE_LIMIT or not decoder.eof or decoder.unused_data:
+            raise ValueError
+        return validate_markers(json.loads(content.decode("utf-8")))
+    except (ValueError, binascii.Error, zlib.error, RecursionError, UnicodeDecodeError) as error:
+        raise ValueError("无效的标记分享码") from error
+
+
+def write_marker_file(path, region, markers):
+    if not markers:
+        raise ValueError("本图没有自定义标记")
+    Path(path).write_bytes(_route_json(_marker_payload(region, markers)))
+
+
+def read_marker_file(path):
+    content = _read_route_bytes(path, MARKER_FILE_LIMIT)
+    if Path(path).suffix.lower() == ".txt":
+        return decode_marker_code(content.decode("utf-8-sig"))
+    try:
+        raw = json.loads(content.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise ValueError("标记文件不是有效的 JSON") from error
+    return validate_markers(raw)
+
+
+def merge_markers(current, incoming):
+    """返回要追加的新标记和重复数；同名且位置相差不到 1 像素算重复。"""
+    added, duplicates = [], 0
+    known = [(m["name"], m["x"], m["y"]) for m in current]
+    for item in incoming:
+        if any(name == item["name"] and abs(x - item["x"]) < 1 and abs(y - item["y"]) < 1
+               for name, x, y in known):
+            duplicates += 1
+            continue
+        known.append((item["name"], item["x"], item["y"]))
+        added.append({"id": uuid.uuid4().hex, "name": item["name"], "x": item["x"], "y": item["y"]})
+    return added, duplicates
+
+
 def sanitize(raw):
     """把任意 JSON 内容整理成合法的用户数据；不合法的单项丢掉，不影响其他项。"""
     data = defaults()
     if not isinstance(raw, dict):
         return data
     raw = _safe_text(raw)
+    announcement_version = raw.get("dismissed_announcement_version")
+    if isinstance(announcement_version, str) and len(announcement_version) <= 64:
+        data["dismissed_announcement_version"] = announcement_version
     window = raw.get("game_window")
     if isinstance(window, dict):
         stem, kind, title = (window.get(key) for key in ("exe_stem", "class", "title"))
@@ -515,7 +704,8 @@ def sanitize(raw):
     if isinstance(filters, dict):
         data["filters"] = {k: v for k, v in filters.items() if isinstance(k, str) and isinstance(v, bool)}
     for key in ("collapsed", "hide_done", "main_topmost", "auto_done",
-                "game_icons", "special_kibo", "special_kibo_sound", "show_spawn_range", *REGION_LAYER_KEYS):
+                "game_icons", "special_kibo", "special_kibo_sound", "show_spawn_range", "onboarding_done",
+                *REGION_LAYER_KEYS):
         if isinstance(raw.get(key), bool):
             data[key] = raw[key]
     if raw.get("theme") in ("dark", "light"):
@@ -546,10 +736,16 @@ def sanitize(raw):
         target["done_hotkey"] = combo if combo != target["hotkey"] else (
             DEFAULT_OVERLAY_KEY if target["hotkey"] == DEFAULT_DONE_KEY else DEFAULT_DONE_KEY)
     data["drawings"] = _clean_drawings(raw.get("drawings"))
-    visibility = raw.get("show_drawings")
-    if isinstance(visibility, dict):
-        data["show_drawings"] = {region: visible for region, visible in visibility.items()
-                                 if region in REGIONS and isinstance(visible, bool)}
+    data["saved_routes"] = _clean_saved_routes(raw.get("saved_routes"))
+    shown_saved = raw.get("shown_saved")
+    if isinstance(shown_saved, dict):
+        data["shown_saved"] = {
+            region: [rid for rid in dict.fromkeys(ids) if isinstance(rid, str)
+                     and any(entry["id"] == rid for entry in data["saved_routes"].get(region, ()))]
+            for region, ids in shown_saved.items() if region in REGIONS and isinstance(ids, list)}
+    sound = raw.get("alert_sound")
+    if isinstance(sound, str) and ALERT_SOUND_NAME.fullmatch(sound):
+        data["alert_sound"] = sound
     shown = raw.get("shown_presets")
     if isinstance(shown, dict):
         data["shown_presets"] = {
@@ -795,7 +991,7 @@ class UserStore:
         payload = {"kind": EXPORT_KIND, "version": 1, "exported": beijing_now(),
                    "done": self.data["done"], "markers": self.data["markers"],
                    "auto_done": self.data["auto_done"],
-                   "drawings": self.data["drawings"],
+                   "drawings": self.data["drawings"], "saved_routes": self.data["saved_routes"],
                    "explore_day": self.data["explore_day"], "explored": self.snapshot_explored(),
                    "sweep": {"catches": [dict(c, image="") for c in self.data["sweep"]["catches"]]}}
         _write_json(path, payload)
@@ -812,7 +1008,7 @@ class UserStore:
     def has_progress(self):
         return (bool(self.data["sweep"]["catches"] or self.data["explored"])
                 or any(grid.cells.any() for grid in self.explored.values())
-                or any(any(self.data[key].values()) for key in PROGRESS_KEYS))
+                or any(any(self.data[key].values()) for key in (*PROGRESS_KEYS, "saved_routes")))
 
     def import_data(self, raw, *, adopt_settings=False, current_sweep=None, migration_root=None):
         if not isinstance(raw, dict) or raw.get("kind") not in (EXPORT_KIND, None):
@@ -864,7 +1060,8 @@ class UserStore:
         new_done = new_markers = 0
         self.import_routes_full = False
         if adopt_settings:
-            for key in incoming.keys() - {*PROGRESS_KEYS, "sweep", "explore_day", "explored"}:
+            for key in incoming.keys() - {*PROGRESS_KEYS, "sweep", "explore_day", "explored",
+                                          "saved_routes", "shown_saved", "alert_sound"}:
                 if key in ("hidden", "main_opacity", "special_kibo", "special_kibo_sound") and key not in raw:
                     continue
                 if key == "overlay":
@@ -895,6 +1092,17 @@ class UserStore:
                     break
                 current.append(stroke)
                 existing.add(stroke["id"])
+        for region, entries in incoming["saved_routes"].items():  # 保存的路线按 id 合并
+            current = self.data["saved_routes"].setdefault(region, [])
+            existing = {entry["id"] for entry in current}
+            for entry in entries:
+                if entry["id"] in existing:
+                    continue
+                if len(current) >= SAVED_ROUTE_LIMIT:
+                    self.import_routes_full = True
+                    break
+                current.append(entry)
+                existing.add(entry["id"])
         sweep = self.data["sweep"]
         if adopt_settings:
             for key in ("enabled", "visible", "mount_radius", "foot_radius"):
