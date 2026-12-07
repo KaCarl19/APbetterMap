@@ -32,6 +32,7 @@ class RouteVisibilityTests(unittest.TestCase):
         window.my_routes_info = Mock()
         window.my_routes_show = Mock()
         window.refresh_preset_rows = Mock()
+        window.refresh_saved_rows = Mock()
         window.request_draw = Mock()
         window.schedule_save = window.store.save
         window.overlay_revision = 0
