@@ -348,11 +348,15 @@ class CatchMonitor:
     def bind_id(self, catch_id):
         self._current_id = catch_id
 
-    def evaluate(self, frame, now):
-        if not frame.is_catch_screen:
+    def observe_absent(self):
+        if self._active:
             self._absent_count += 1
             if self._absent_count >= 2:
                 self.reset()
+
+    def evaluate(self, frame, now):
+        if not frame.is_catch_screen:
+            self.observe_absent()
             return None
 
         self._absent_count = 0

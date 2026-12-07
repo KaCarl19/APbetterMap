@@ -149,6 +149,7 @@ class KiboCatchTests(unittest.TestCase):
         self.assertIsNone(monitor.evaluate(first, now=10.8))
 
         # Rainbow talent finishes animating in -> upgrades c1 instead of adding c2.
+        monitor.observe_absent()
         upgraded = CatchFrame(True, True, prefix="异色", name="异色小夜蝠", shiny=True)
         up_action = monitor.evaluate(upgraded, now=11.6)
         self.assertEqual(up_action, ("upgrade", "c1", upgraded))

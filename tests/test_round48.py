@@ -164,6 +164,18 @@ class Round48Tests(unittest.TestCase):
         self.assertEqual(snapshot[3]["loaded_regions"], ["xysg"])
         self.assertEqual(window.worker.events.get(), ("diagnostic_saved", ("folder", True)))
 
+    def test_diagnostic_exports_before_first_capture(self):
+        window = ui.MapWindow.__new__(ui.MapWindow)
+        window.worker = SimpleNamespace(diagnostic_snapshot=None, events=SimpleQueue())
+        with (patch.object(ui, "Thread") as thread,
+              patch.object(diagnose, "export", return_value="folder") as export):
+            window.save_diagnostic()
+            window.save_diagnostic()
+            thread.assert_called_once()
+            thread.call_args.kwargs["target"]()
+        export.assert_called_once_with((None, False, False, {"tracker_state": "尚未生成抓屏快照"}))
+        self.assertEqual(window.worker.events.get(), ("diagnostic_saved", ("folder", False)))
+
     def test_t9_diagnostic_omits_cloud_title(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

@@ -59,8 +59,8 @@ class Round36Tests(unittest.TestCase):
         self.assertFalse(hit)
 
     def test_worker_setting_and_throttle(self):
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
+        for enabled, visible in ((False, True), (True, True), (True, False)):
+            with self.subTest(enabled=enabled, visible=visible):
                 worker = app.LiveWorker(10, None)
                 worker.special_kibo_enabled = enabled
                 worker.stop = Mock()
@@ -68,7 +68,7 @@ class Round36Tests(unittest.TestCase):
                 capture = Mock(window_snapshot=(1, None, None), client_key=None, circle=None,
                                circle_source="default", is_foreground=False)
                 capture.grab.return_value = minimap(synthetic_icon()), None
-                tracker = Mock(visible=False, matchable=False, step=Mock(return_value=(None, "跟踪中", None)))
+                tracker = Mock(visible=visible, matchable=False, step=Mock(return_value=(None, "跟踪中", None)))
                 with (patch.object(app, "perf_counter", side_effect=[0] * 3 + [.1] * 3 + [.25] * 3),
                       patch.object(app, "SweepSampler"),
                       patch.object(app, "Tracker", return_value=tracker),
@@ -76,9 +76,21 @@ class Round36Tests(unittest.TestCase):
                       patch.object(special_kibo, "detect_score", wraps=special_kibo.detect_score) as detect):
                     worker.track(capture, Mock(levels={}), Mock())
                 alerts = [event for event in worker.drain() if event[0] == "special_kibo"]
-                self.assertEqual(alerts, [("special_kibo", .25)] if enabled else [])
-                self.assertEqual(detect.call_count, 2 if enabled else 0)
-                self.assertEqual(load.call_count, int(enabled))
+                self.assertEqual(alerts, [("special_kibo", .25)] if enabled and visible else [])
+                self.assertEqual(detect.call_count, 2 if enabled and visible else 0)
+                self.assertEqual(load.call_count, int(enabled and visible))
+
+    def test_color_valid_icon_survives_stronger_grayscale_peak(self):
+        template = synthetic_icon()
+        frame = minimap(template)
+        grey = cv2.cvtColor(cv2.cvtColor(template, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+        frame[120:158, 150:188] = grey
+        scores = np.zeros((253, 273), np.float32)
+        scores[120, 150], scores[40, 75] = .99, .90
+        with patch.object(cv2, "matchTemplate", return_value=scores):
+            hit, score = special_kibo.detect_score(frame, template)
+        self.assertTrue(hit)
+        self.assertAlmostEqual(score, .90)
 
     def test_store_migrates_missing_settings_and_preserves_explicit_false(self):
         old = sanitize({"auto_done": False})
@@ -97,8 +109,8 @@ class Round36Tests(unittest.TestCase):
             window.tracking_notice.assert_called_once_with(SPECIAL_KIBO_MESSAGE)
             window.overlay.show_toast.assert_called_once_with(
                 SPECIAL_KIBO_MESSAGE, 10 + SPECIAL_KIBO_NOTICE_SECONDS)
-            sound.MessageBeep.assert_called_once_with(sound.MB_OK)
+            window.play_alert_sound.assert_called_once_with()
             window.store.data["special_kibo_sound"] = False
             MapWindow.show_special_kibo(window, 10)
             self.assertEqual(window.tracking_notice.call_count, 2)
-            self.assertEqual(sound.MessageBeep.call_count, 1)
+            self.assertEqual(window.play_alert_sound.call_count, 1)

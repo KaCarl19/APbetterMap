@@ -8,7 +8,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from bsm.calibrate import crop_roi, detect_minimap, prior_circle, roi_bounds, search_size
+from bsm.calibrate import calibrate_minimap, crop_roi, detect_minimap, prior_circle, roi_bounds, search_size
 from bsm.capture import Capture, capture_roi
 from bsm import config
 from bsm.mapdata import read_image
@@ -50,6 +50,52 @@ def measure_cases():
 
 
 class CalibrationTests(unittest.TestCase):
+    def test_ultrawide_shifted_ring_is_detected_without_hough(self):
+        frame = np.full((720, 1440, 3), 24, np.uint8)
+        cv2.circle(frame, (233, 165), 123, (220, 220, 220), 2, cv2.LINE_AA)
+        with patch("bsm.calibrate._detect_hough") as hough:
+            result, source = calibrate_minimap(frame, (3440, 1440))
+        hough.assert_not_called()
+        self.assertEqual(source, "band")
+        np.testing.assert_allclose(result[:3], (233, 165, 123), atol=2)
+
+    def test_overlay_calibration_retries_second_uncovered_area(self):
+        source = object.__new__(Capture)
+        source.cloud = source.check_cache = False
+        source.recovery_index = 0
+        source.circle = None
+        source.overlay_rect = (450, 380, 300, 300)
+        circle = (280, 300, 123)
+        with (patch.object(source, "_grab", return_value=np.zeros((20, 20, 3), np.uint8)) as grab,
+              patch("bsm.capture.calibrate_minimap", side_effect=[(None, None), ((*circle, 10), "hough")]),
+              patch.object(source, "_use_circle") as use):
+            source._calibrate(0, 0, 2560, 1440, "2560x1440")
+        self.assertEqual([(call.args[0]["width"], call.args[0]["height"])
+                          for call in grab.call_args_list], [(1152, 380), (450, 720)])
+        use.assert_called_once_with("2560x1440", circle, "hough")
+
+    def test_overlay_beside_minimap_allows_recovery_but_covered_crop_is_rejected(self):
+        size = 2560, 1440
+        circle = prior_circle(*size)
+        left, top = -2560, 80
+        for offset, accepted in ((400, True), (180, False)):
+            with self.subTest(offset=offset):
+                source = object.__new__(Capture)
+                source.cloud = source.check_cache = False
+                source.recovery_index = 0
+                source.circle = None
+                source.overlay_rect = left + offset, top + 220, 300, 300
+                frame = np.zeros((720, 400, 3), np.uint8)
+                with (patch.object(source, "_grab", return_value=frame) as grab,
+                      patch("bsm.capture.calibrate_minimap", return_value=((*circle, 10), "prior")),
+                      patch.object(source, "_use_circle") as use):
+                    source._calibrate(left, top, *size, "2560x1440", recover=True)
+                if accepted:
+                    grab.assert_called_once_with(dict(left=left, top=top, width=400, height=720))
+                    use.assert_called_once_with("2560x1440", circle, "prior")
+                else:
+                    use.assert_not_called()
+
     @classmethod
     def setUpClass(cls):
         cls.threads = cv2.getNumThreads()

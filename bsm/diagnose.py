@@ -91,11 +91,16 @@ def export(snapshot, *, directory=None, temp_directory=None, log_path=None, home
     data = {key: metadata[key] for key in (
         "client_size", "window_dpi", "monitor", "dpi_awareness_result", "prior", "circle",
         "circle_source", "prior_distance", "region_choice", "searched_scope",
-        "loaded_regions", "search_outcomes", "window_exe_stem") if key in metadata}
+        "loaded_regions", "search_outcomes", "window_exe_stem", "capture_state",
+        "capture_hint", "tracker_state", "capture_flags", "frame_shape", "frame_age_ms",
+        "tracking", "recognition", "recent_transitions") if key in metadata}
     if metadata.get("window_type") == "云游戏窗口":
         data.update({key: metadata[key] for key in ("window_type", "viewport_rect", "window_class")
                      if key in metadata})
-    data.update(version=VERSION, frozen=bool(getattr(sys, "frozen", False)),
+    data.update(schema_version=2, version=VERSION, frozen=bool(getattr(sys, "frozen", False)),
+                runtime={"python": ".".join(map(str, sys.version_info[:3])),
+                         "opencv": cv2.__version__, "numpy": np.__version__,
+                         "architecture_bits": 64 if sys.maxsize > 2**32 else 32},
                 windows_build=sys.getwindowsversion().build if sys.platform == "win32" else None,
                 minimap_visible=bool(visible), quadrant_stats=None, image_stats=None)
     if metadata.get("game_not_found"):

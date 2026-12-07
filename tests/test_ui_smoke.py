@@ -27,6 +27,13 @@ POINT = Point("smoke", "测试传送点", "传送", 3386, 5590)
 FIX = Fix(REGION, POINT.x, POINT.y, 1.7, .8, .2)
 
 
+def onboarded(path):
+    """界面测试默认已看过新手提示，避免启动时自动弹出；新手提示有专门的测试。"""
+    store = UserStore(path)
+    store.data["onboarding_done"] = True
+    return store
+
+
 class FakeWorker(LiveWorker):
     def start_asset_download(self):
         self.asset_started = True
@@ -94,14 +101,55 @@ class ImmediateThread:
 
 
 class UISmokeTests(unittest.TestCase):
+    def test_startup_announcement_can_be_hidden_until_next_version(self):
+        canvas = self.win.canvas
+        card = next(child for child in canvas.winfo_children()
+                    if any(isinstance(widget, tk.Text)
+                           for row in child.winfo_children() for widget in row.winfo_children()))
+        message = next(widget for row in card.winfo_children()
+                       for widget in row.winfo_children() if isinstance(widget, tk.Text))
+        for text in ("更新内容", "可能仍存在的问题", "待实机验证", "697437136"):
+            self.assertIn(text, message.get("1.0", "end"))
+        actions = next(row for row in card.winfo_children()
+                       if any(isinstance(widget, ui.ttk.Checkbutton) for widget in row.winfo_children()))
+        scroll = next(widget for widget in message.master.winfo_children()
+                      if isinstance(widget, ui.ttk.Scrollbar))
+        message.update_idletasks()
+        self.root.tk.call(scroll.cget("command"), "moveto", 1)
+        self.assertGreater(message.yview()[0], 0)
+        self.assertTrue(scroll.bind("<MouseWheel>"))
+        self.assertTrue(message.bind("<MouseWheel>"))
+        checkbox, close, tour = actions.winfo_children()
+        self.assertEqual(tour.label, "新手提示")
+        checkbox.invoke()
+        close.command()
+        self.assertFalse(card.winfo_exists())
+        self.win.store.save()
+        saved = UserStore(self.win.store.path)
+        self.assertEqual(saved.data["dismissed_announcement_version"], ui.VERSION)
+        before = canvas.winfo_children()
+        self.win.show_startup_announcement()
+        self.assertEqual(canvas.winfo_children(), before)
+        self.win.announcement_button.command()
+        reopened = self.win.announcement_card
+        self.assertIsNotNone(reopened)
+        self.win.announcement_button.command()
+        self.assertIs(self.win.announcement_card, reopened)
+        actions = next(row for row in reopened.winfo_children()
+                       if any(isinstance(widget, ui.ttk.Checkbutton) for widget in row.winfo_children()))
+        actions.winfo_children()[1].command()  # 「知道了」
+        self.assertEqual(self.win.store.data["dismissed_announcement_version"], ui.VERSION)
+        with patch.object(ui, "VERSION", "99.0.0"):
+            self.win.show_startup_announcement()
+        self.assertEqual(len(canvas.winfo_children()), len(before) + 1)
+
     def setUp(self):
         stack = self.enterContext(ExitStack())
         self.temp = Path(stack.enter_context(TemporaryDirectory())).resolve()
         install = self.temp / "installs" / "current"
         install.mkdir(parents=True)
         stack.enter_context(patch.object(config, "PATH", install / "config.json"))
-        stack.enter_context(patch.object(ui, "UserStore",
-                                         lambda: UserStore(install / "data" / "user.json")))
+        stack.enter_context(patch.object(ui, "UserStore", lambda: onboarded(install / "data" / "user.json")))
         stack.enter_context(patch.object(ui, "Thread", ImmediateThread))
         stack.enter_context(patch.object(ui, "dark_title"))
         stack.enter_context(patch.object(ui, "ancestor"))

@@ -211,6 +211,9 @@ class Round28Tests(unittest.TestCase):
             blocked = root / "blocked"
             blocked.touch()
             folder = export((frame, True, True, {"circle": (193, 165, 123),
+                                                "frame_age_ms": 800,
+                                                "capture_flags": {"fullscreen": True},
+                                                "recent_transitions": [{"ago_ms": 400, "visible": False}],
                                                 "window_title": "private title", "x": 100}),
                             directory=blocked, temp_directory=root / "fallback",
                             log_path=log, home=home)
@@ -224,6 +227,10 @@ class Round28Tests(unittest.TestCase):
             self.assertTrue((frame == 123).all())
             data = json.loads((folder / "diag.json").read_text(encoding="utf-8"))
             self.assertEqual(data["image_stats"]["mean_luma"], 123)
+            self.assertEqual(data["schema_version"], 2)
+            self.assertEqual(data["frame_age_ms"], 800)
+            self.assertEqual(data["capture_flags"], {"fullscreen": True})
+            self.assertEqual(data["recent_transitions"], [{"ago_ms": 400, "visible": False}])
             self.assertNotIn("window_title", data)
             self.assertNotIn("x", data)
             tail = (folder / "log.txt").read_text(encoding="utf-8")

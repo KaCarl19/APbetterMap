@@ -46,7 +46,83 @@ def _keycap_span(frame_bgr, dx_h, width, height, half=KEYCAP_HALF):
 
 
 def mount_crop(width, height):
-    return max(0, width - round(.36 * height)), round(.88 * height)
+    return max(0, width - round(.36 * height)), round(.68 * height)
+
+
+# 文字优先：右侧按键提示列表步行时有「骑乘 / 开启骑乘轮盘 长按」（约 .55–.70 画面高），骑乘时有「退出骑乘」；
+# 骑乘时底部技能栏还有 Space。整块一起 OCR 容易被背景干扰，所以分成几条横带逐条读（每条约 8 ms），
+# 读到就停；全部读不出再退回下面的几何判断。所有位置按画面高度算、从右边缘量，适配各种分辨率和带鱼屏。
+MOUNT_TEXT_LEFT = .45
+MOUNT_TEXT_BANDS = ((.53, .64), (.60, .71), (.66, .77), (.93, .995))
+
+
+def mount_text_region(width, height):
+    """返回 (x, y, w, h)：相对游戏客户区的右下方文字区域，同时包含 mount_crop 的范围。"""
+    x = max(0, width - round(MOUNT_TEXT_LEFT * height))
+    y = min(round(MOUNT_TEXT_BANDS[0][0] * height), mount_crop(width, height)[1])
+    return x, y, width - x, height - y
+
+
+def mount_text_scale(height):
+    """把文字缩放到接近 1080p–1600p 的字号：低分辨率放大（最多 3 倍），4K 缩小。"""
+    if height < 1080:
+        return min(3.0, 2160 / height)
+    if height > 1600:
+        return 1440 / height
+    return 1.0
+
+
+def mount_text_bands(view, height):
+    """从 mount_text_region 截到的画面里切出各条文字带（已按分辨率缩放）。"""
+    top = view.shape[0] - height  # 区域底边就是画面底边
+    scale = mount_text_scale(height)
+    for a, b in MOUNT_TEXT_BANDS:
+        band = view[max(0, round(a * height) + top):max(0, round(b * height) + top)]
+        if band.size == 0:
+            continue
+        if scale != 1.0:
+            band = cv2.resize(band, None, fx=scale, fy=scale,
+                              interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
+        yield band
+
+
+def mount_from_text(text):
+    """按 OCR 文字判断：退出骑乘 / Space → 骑乘；开启骑乘轮盘 → 步行；都没有 → None。
+    低分辨率下「骑」常被认错，所以只要求关键片段。"""
+    t = (text or "").replace(" ", "")
+    if "退出" in t or "出骑" in t or "space" in t.casefold():
+        return MountState(True)
+    if "轮盘" in t or "乘轮" in t or "开启" in t or "启骑" in t:
+        return MountState(False)
+    return None
+
+
+def detect_flight_keycaps(frame_bgr, height):
+    """识别右侧飞行 HUD 的 Space、Ctrl 和四枚单字母键帽。"""
+    band = frame_bgr[-round(.30 * height):, -round(.23 * height):]
+    low = band.min(axis=2)
+    high = band.max(axis=2)
+    mask = ((low >= 205) & (high - low <= 35)).astype(np.uint8)
+    _, _, boxes, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    caps = sorted((y, x + w, w, h) for x, y, w, h, area in boxes[1:]
+                  if .012 <= h / height <= .034 and .013 <= w / height <= .087
+                  and area >= .48 * w * h)
+    for i in range(len(caps) - 5):
+        rows = caps[i:i + 6]
+        y, right, space, key_height = rows[0]
+        ctrl = rows[1][2]
+        if not (1.2 * ctrl <= space <= 1.8 * ctrl and 1.7 * key_height <= ctrl <= 2.8 * key_height):
+            continue
+        step = rows[1][0] - y
+        if (.022 <= step / height <= .052
+                and all(abs(row[1] - right) <= .006 * height
+                        and abs(row[3] - key_height) <= .006 * height
+                        for row in rows[1:])
+                and all(abs(row[0] - y - j * step) <= .009 * height
+                        for j, row in enumerate(rows[2:], 2))
+                and all(.72 <= row[2] / key_height <= 1.34 for row in rows[2:])):
+            return True
+    return False
 
 
 def detect_mount_state(frame_bgr, client_size=None):
@@ -57,6 +133,8 @@ def detect_mount_state(frame_bgr, client_size=None):
     width, height = client_size or frame_bgr.shape[1::-1]
     if height < 200 or width < 320:
         return None
+    if detect_flight_keycaps(frame_bgr, height):
+        return MountState(True)
     if _keycap_span(frame_bgr, KEYCAP_GAP[0], width, height, KEYCAP_GAP[1]) > 0:
         return None
     space = _keycap_span(frame_bgr, MOUNT_SPACE[0], width, height)

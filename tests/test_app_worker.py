@@ -105,10 +105,11 @@ class WorkerTests(unittest.TestCase):
         capture.grab_client.return_value = frame
         sampler = app.SweepSampler(capture, SimpleQueue())
         sampler.ocr = Mock(unavailable=False)
+        sampler.read_pc_mount = mount = Mock(return_value=MountState(True))
         snapshot = (101, (0, 0, 1280, 720), (20, 10, 160, 160))
         fix = Fix("xysg", 100, 200, .9, 1, .2)
         special = CatchFrame(True, True, prefix="星彩", shiny=True)
-        with (patch.object(app, "detect_mount_state", return_value=MountState(True)) as mount,
+        with (
               patch.object(app, "analyze_catch_frame", return_value=special) as analyze):
             sampler.sample(1, snapshot, fix, 2)
             sampler.sample(1.1, snapshot, fix, 2)
@@ -116,8 +117,9 @@ class WorkerTests(unittest.TestCase):
             sampler.sample(2.1, snapshot, None, 2)
             sampler.sample(2.7, snapshot, None, 2)
             sampler.sample(3, snapshot, None, 2)
-        mount.assert_called_once_with(frame, (1280, 720))
+        mount.assert_called_once_with((1280, 720))
         self.assertEqual(analyze.call_count, 2)
+        self.assertEqual(sampler.events.get_nowait(), ("mount_state", (2, True)))
         self.assertEqual(sampler.events.get_nowait(), ("sweep_fix", (2, fix, True, 1)))
         self.assertEqual(sampler.events.get_nowait(), ("sweep_fix", (2, fix, True, 1.1)))
         name, (generation, anchor, _, action, result, screenshot) = sampler.events.get_nowait()

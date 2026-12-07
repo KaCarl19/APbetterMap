@@ -357,7 +357,9 @@ class Capture:
         self.check_cache = False
         self.logged_calibration = None
         self._window_snapshot = (None, None, None)
-        self.calibration = load()["calibration"]
+        settings = load()
+        self.calibration = settings["calibration"]
+        self.manual = settings.get("manual_minimap", {})
 
     def close(self):
         if self.screen is not None:
@@ -371,6 +373,9 @@ class Capture:
             return False
         width, height = self.client_key[1:3]
         size = f"{width}x{height}"
+        for key in {self.client_size(), getattr(self, "manual_used", None)} & set(getattr(self, "manual", {})):
+            self.manual = config.save_manual_minimap(key, None)
+        self.manual_used = None
         if not self.cloud:
             with config._SAVE_LOCK:
                 settings = config.read_settings(strict=True)
@@ -387,6 +392,44 @@ class Capture:
         self.last_good = now
         self.next_calibration = now
         return True
+
+    def client_size(self):
+        """手动小地图位置的保存键：电脑客户端 "宽x高"，云游戏 / 其他窗口 "cloud:宽x高"。"""
+        if self.client_key is None:
+            return None
+        size = f"{self.client_key[1]}x{self.client_key[2]}"
+        return f"cloud:{size}" if getattr(self, "cloud", False) else size
+
+    def manual_circle(self, key):
+        """当前窗口的手动小地图位置。没有完全相同的尺寸时，用同类窗口、同宽高比的记录按高度等比缩放
+        （例如浏览器窗口最大化 / 还原），返回 (圆, 来源键)。"""
+        manual = getattr(self, "manual", {})
+        if key in manual:
+            return tuple(manual[key]), key
+        prefix, _, size = key.rpartition(":")
+        width, height = map(int, size.split("x"))
+        for other in reversed(list(manual)):
+            other_prefix, _, other_size = other.rpartition(":")
+            ow, oh = map(int, other_size.split("x"))
+            if other_prefix == prefix and abs(ow / oh - width / height) < .01:
+                k = height / oh
+                return tuple(v * k for v in manual[other]), other
+        return None, None
+
+    def set_manual(self, size, circle, now):
+        """玩家手动指定（circle=None 时取消）当前分辨率的小地图位置。"""
+        self.manual = config.save_manual_minimap(size, circle)
+        self.calibration.pop(size, None)
+        self.manual_used = None
+        if circle is not None and size not in self.manual:
+            raise ValueError("小地图位置超出游戏画面")
+        if self.client_size() == size:
+            self.circle = None
+            self.circle_source = "default"
+            self.check_cache = False
+            self.recovery_index = 0
+            self.last_good = now
+            self.next_calibration = now
 
     def window_dpi(self):
         if self.hwnd and sys.platform == "win32" and hasattr(user, "GetDpiForWindow"):
@@ -407,7 +450,7 @@ class Capture:
             self.last_good = now
         if state == "已定位":
             self.recovery_index = 0
-            if self.circle is not None and not self.cloud:
+            if self.circle is not None and not self.cloud and self.circle_source != "manual":
                 width, height = self.client_key[1:3]
                 self._save_calibration(f"{width}x{height}")
 
@@ -462,16 +505,42 @@ class Capture:
                 self.check_cache = False
                 return
         sw, sh = search_size(width, height)
-        if min(sw, sh) < 20 or self.occluded(left, top, sw, sh):
-            return
-        frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
-        self.dark_client = CaptureHealth.dark(frame)
+        clipped_search = self.occluded(left, top, sw, sh)
+        search_areas = [(sw, sh)]
+        if clipped_search:
+            # Keep the original client-space origin and exclude the overlay
+            # from calibration pixels. It often sits just beside the HUD.
+            ox, oy, _, _ = self.overlay_rect
+            clear_width = max(0, ox - left)
+            clear_height = max(0, oy - top)
+            _, _, expected_right, expected_bottom = roi_bounds(
+                *(self.circle or prior_circle(width, height)))
+            search_areas = sorted(
+                [(clear_width, sh), (sw, clear_height)],
+                key=lambda area: (area[0] >= expected_right and area[1] >= expected_bottom,
+                                  area[0] * area[1]),
+                reverse=True,
+            )
         cached = self.circle if self.check_cache and not recover else None
-        detection, source = calibrate_minimap(frame, (width, height), cached,
-                                              prefer_hough=recover and mode == 0)
-        self.check_cache = False
-        if detection is not None:
+        for sw, sh in search_areas:
+            if min(sw, sh) < 20:
+                continue
+            frame = self._grab(dict(left=left, top=top, width=sw, height=sh))
+            if not clipped_search:
+                self.dark_client = CaptureHealth.dark(frame)
+            detection, source = calibrate_minimap(frame, (width, height), cached,
+                                                  prefer_hough=recover and mode == 0)
+            if detection is None:
+                continue
+            if clipped_search:
+                _, _, right, bottom = roi_bounds(*detection[:3])
+                if right > sw or bottom > sh:
+                    continue
+            self.check_cache = False
             self._use_circle(size, detection[:3], source)
+            return
+        if not clipped_search and min(sw, sh) >= 20:
+            self.check_cache = False
 
 
     def character_keys(self):
@@ -596,9 +665,17 @@ class Capture:
                 self.circle = None
                 self.circle_source = "default"
                 self.next_calibration = self.last_good = now
+        manual, self.manual_used = self.manual_circle(self.client_size())
+        if manual is not None:
+            # 玩家手动框选过小地图：直接用，不再自动校准或换位置。
+            if self.circle != manual or self.circle_source != "manual":
+                self.circle, self.circle_source, self.check_cache = manual, "manual", False
+                logging.info("小地图校准: %s manual -> 中心(%.0f,%.0f) 半径%.0f", self.client_size(), *manual)
         recover = now - self.last_good >= 10
         recovery_due = max(self.next_calibration, self.last_good + 10)
-        if recover:
+        if manual is not None:
+            calibrate = False
+        elif recover:
             calibrate = not defer_recovery or self.recovery_index > 0 or now >= recovery_due + 4
         else:
             calibrate = self.circle is None or self.check_cache

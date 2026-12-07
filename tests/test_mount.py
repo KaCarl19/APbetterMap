@@ -6,6 +6,20 @@ import numpy as np
 from bsm.mount import MountMonitor, MountState, detect_mount_state, mount_crop
 
 
+class FlightMountTests(unittest.TestCase):
+    def test_vertical_flight_keycaps(self):
+        for width, height in ((2560, 1440), (1920, 1080)):
+            x, y = mount_crop(width, height)
+            crop = np.zeros((height - y, width - x, 3), np.uint8)
+            right = round(.30 * height)
+            for i, fraction in enumerate((.061, .044, .020, .020, .020, .020)):
+                top = round((.056 + i * .035) * height)
+                crop[top:top + round(.020 * height), right - round(fraction * height):right] = 245
+            self.assertEqual(detect_mount_state(crop, (width, height)), MountState(True))
+            crop[round(.22 * height):] = 0
+            self.assertIsNone(detect_mount_state(crop, (width, height)))
+
+
 RIDE_KEYS = ((.250, "Space", .037), (.171, "Shift", .029), (.075, "E", .007))
 FOOT_KEYS = ((.342, "Shift", .029), (.256, "Q", .010), (.165, "E", .007), (.074, "R", .008))
 

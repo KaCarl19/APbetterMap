@@ -45,6 +45,29 @@ class GameFallbackTest(unittest.TestCase):
 
 
 class TrackerTest(unittest.TestCase):
+    def test_single_missing_frame_recovers_only_with_fresh_match(self):
+        origin = Fix("xysg", 100, 200, 1.74, .8, .2)
+        moved = Fix("xysg", 110, 200, 1.74, .8, .2)
+        for missing in (1, 2):
+            with self.subTest(missing=missing):
+                matcher = Mock()
+                tracker = Tracker(matcher)
+                tracker.visible = tracker.matchable = True
+                tracker.lock(origin, 0)
+                with patch("bsm.locator.minimap_visible", return_value=False):
+                    for i in range(missing):
+                        self.assertIsNone(tracker.step(object(), .1 * (i + 1))[0])
+                        self.assertFalse(tracker.matchable)
+                matcher.continuity.return_value = moved if missing == 1 else None
+                matcher.reacquire.return_value = None
+                with patch("bsm.locator.minimap_visible", return_value=True):
+                    fix = tracker.step(object(), .3)[0]
+                self.assertEqual(fix, moved if missing == 1 else None)
+                if missing == 1:
+                    matcher.reacquire.assert_not_called()
+                else:
+                    matcher.reacquire.assert_called_once()
+
     @patch("bsm.locator.minimap_visible", return_value=True)
     def test_local_failure_holds_then_recovers_or_expires(self, _):
         anchor = Fix("xysg", 100, 200, 1.74, .70, .15)

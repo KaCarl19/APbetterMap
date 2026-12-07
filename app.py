@@ -13,6 +13,7 @@ from threading import Event, Lock, Thread, current_thread
 from time import perf_counter, sleep
 
 import cv2
+import numpy as np
 
 from bsm.assets import download_all, download_bundle, missing_assets
 from bsm import capture as capture_api
@@ -26,7 +27,8 @@ from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTE
                          exp_popup_region, has_exp_badge, has_pickup_text, pickup_region,
                          pickup_text_band, read_exp)
 from bsm.overlay import intersects_roi
-from bsm.mount import MountMonitor, detect_mobile_mount_state, detect_mount_state
+from bsm.mount import (MountMonitor, detect_mobile_mount_state, detect_mount_state, mount_crop,
+                       mount_from_text, mount_text_bands, mount_text_region)
 from bsm.poi import FILES, POIIndex
 from bsm.locator import FOG_STATE, Matcher, SCALES, WIDE_SCALES, Tracker
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
@@ -122,6 +124,8 @@ class LiveWorker:
         self.failed = Event()
         self.failed_thread = None
         self.calibration_reset = Event()
+        self.minimap_shot = Event()          # 界面要一张游戏画面截图，用来手动框选小地图
+        self.manual_minimap = SimpleQueue()  # (分辨率, (x, y, r) 或 None)
         self.resume_sampling = SimpleQueue()
         self.thread = None
         self.diagnostic_snapshot = None
@@ -134,6 +138,18 @@ class LiveWorker:
         self.sampling_paused = set()
         self.map_error = None
         self.period = 1 / min(15, max(1, hz))
+
+    def take_minimap_shot(self, capture):
+        """游戏在前台时截一张完整客户区，交给界面手动框选小地图。"""
+        if capture.client_key is None or not capture.foreground_now():
+            return
+        self.minimap_shot.clear()
+        frame = capture.grab_client()
+        size = capture.client_size()
+        if frame is None or size is None:
+            self.minimap_shot.set()  # 被悬浮窗挡住或刚切走：下一轮再试
+            return
+        self.events.put(("minimap_shot", (size, frame)))
 
     def drain(self):
         for _ in range(POLL_EVENT_LIMIT):
@@ -385,6 +401,10 @@ class LiveWorker:
         next_wide = 0
         scope = None
         last_frame = None
+        last_frame_at = None
+        diagnostic_transitions = deque(maxlen=32)
+        diagnostic_sample = None
+        kibo_sample = None
         diagnostic_key = object()
         client_metadata = {}
         missing_selection = None
@@ -457,6 +477,20 @@ class LiveWorker:
                     epoch += 1
                     last_frame = None
                 self.events.put(("tracking_notice", message))
+            while not self.manual_minimap.empty():
+                size, circle = self.manual_minimap.get_nowait()
+                try:
+                    capture.set_manual(size, circle, start)
+                except (OSError, ValueError) as error:
+                    message = f"保存小地图位置失败：{error}"
+                else:
+                    message = "已使用手动选择的小地图位置" if circle else "已恢复自动识别小地图"
+                    tracker = Tracker(matcher, effective)
+                    epoch += 1
+                    last_frame = None
+                self.events.put(("tracking_notice", message))
+            if self.minimap_shot.is_set():
+                self.take_minimap_shot(capture)
             calibrating = False
 
             def show_calibration():
@@ -494,6 +528,7 @@ class LiveWorker:
             if snapshot[0] != previous_window[0] or capture.client_key != previous_key:
                 kibo_monitor.reset()
                 next_kibo_sample = 0
+                kibo_sample = None
             if snapshot != previous_window:
                 previous_window = snapshot
                 self.events.put(("roi", snapshot))
@@ -505,22 +540,27 @@ class LiveWorker:
                 kibo_scaled.clear()
                 kibo_monitor.reset()
                 next_kibo_sample = 0
-            if (kibo_enabled and not self.special_kibo_failed
+                kibo_sample = None
+            was_visible = tracker.visible
+            was_matchable = tracker.matchable
+            fix, state, _ = tracker.step(frame, start)
+            if not tracker.visible:
+                kibo_monitor.interrupt()
+            if (kibo_enabled and not self.special_kibo_failed and tracker.visible
                     and getattr(frame, "ndim", 0) == 3 and start >= next_kibo_sample):
                 next_kibo_sample = start + special_kibo.DETECT_INTERVAL
                 try:
                     if kibo_template is None:
                         kibo_template = special_kibo.load_template()
                     hit, score = special_kibo.detect_score(frame, kibo_template, scaled_templates=kibo_scaled)
-                    if kibo_monitor.update(hit, start):
+                    alerted = kibo_monitor.update(hit, start)
+                    kibo_sample = start, bool(hit), round(float(score), 3), alerted
+                    if alerted:
                         logging.info("特殊奇波提醒 分数 %.2f", score)
                         self.events.put(("special_kibo", start))
                 except Exception:
                     self.special_kibo_failed = True
                     logging.exception("特殊奇波提醒出错")
-            was_visible = tracker.visible
-            was_matchable = tracker.matchable
-            fix, state, _ = tracker.step(frame, start)
             if (tracker.visible != was_visible or tracker.matchable != was_matchable
                     or (pending and fix and not tracker.provisional)):
                 epoch += 1
@@ -575,6 +615,7 @@ class LiveWorker:
                 pending = future, epoch, start, scope
             if frame is not None and capture.is_foreground:
                 last_frame = frame
+                last_frame_at = start
             if capture.client_key != diagnostic_key:
                 diagnostic_key = capture.client_key
                 client = diagnostic_key[1:3] if diagnostic_key else None
@@ -583,16 +624,14 @@ class LiveWorker:
                                    "prior": prior_circle(*client) if client else None}
             prior = client_metadata["prior"]
             window_metadata = getattr(game_window, "diagnostics", None)
-            self.diagnostic_snapshot = (
-                last_frame, capture.is_foreground, tracker.visible,
-                {**client_metadata, **(window_metadata if isinstance(window_metadata, dict) else {}),
+            metadata = {**client_metadata, **(window_metadata if isinstance(window_metadata, dict) else {}),
                  "game_not_found": capture_state == "未找到游戏",
                  "dpi_awareness_result": capture_api.DPI_AWARENESS_RESULT,
                  "circle": capture.circle, "circle_source": capture.circle_source,
                  "capture_hint": capture_hint,
                  "prior_distance": prior_distance(capture.circle, prior) if capture.circle and prior else None,
                  "region_choice": region or "auto", "searched_scope": scope or "auto",
-                 "loaded_regions": list(matcher.levels), "search_outcomes": tuple(outcomes)})
+                 "loaded_regions": list(matcher.levels), "search_outcomes": tuple(outcomes)}
             located = frame is not None and fix is not None and state == "已定位"
             heading = estimate_heading(frame) if located else None
             elapsed = (perf_counter()-start)*1000
@@ -609,7 +648,7 @@ class LiveWorker:
             if not recording or not located or capture.client_key != previous_key:
                 sweep.break_coverage()
             if not foreground or capture.client_key != previous_key:
-                sweep.reset()
+                sweep.reset(keep_mount=capture.client_key == previous_key)
                 sweep.auto_context = None
             sweep.publish_ocr(recording or (foreground and auto_options[0]))
             if "刷奇波识别" not in self.sampling_paused:
@@ -618,6 +657,43 @@ class LiveWorker:
             self.sample_optional("自动标记", sweep.sample_auto, start, snapshot,
                                  fix if located else None, generation,
                                  auto_options if foreground else (False, auto_options[1]))
+            image, visible = last_frame, tracker.visible
+            health = (display_state, bool(foreground), bool(visible), bool(tracker.matchable),
+                      capture.circle_source, capture_hint)
+            if health != diagnostic_sample:
+                diagnostic_sample = health
+                diagnostic_transitions.append((start, health))
+            metadata.update(
+                capture_state=capture_state, tracker_state=display_state,
+                capture_flags={"foreground": bool(foreground),
+                               "fullscreen": getattr(capture, "fullscreen", False) is True,
+                               "cloud": getattr(capture, "cloud", False) is True,
+                               "dark": getattr(capture, "dark_client", False) is True,
+                               "overlay_present": auto_options[1] is not None,
+                               "overlay_over_minimap": bool(auto_options[1] and
+                                   intersects_roi(auto_options[1], snapshot[2], margin=0))},
+                frame_shape=list(image.shape) if getattr(image, "ndim", 0) == 3 else None,
+                frame_age_ms=round((start - last_frame_at) * 1000) if image is not None else None,
+                tracking={"matchable": bool(tracker.matchable), "located": located,
+                          "search_pending": pending is not None, "fps": round(fps, 1),
+                          "tick_ms": round(elapsed, 1), "target_hz": round(1 / self.period, 1)},
+                recognition={"sweep_enabled": self.sweep_active.is_set(),
+                             "auto_mark_enabled": bool(auto_options[0]),
+                             "mount_detected": getattr(sweep.mount.state, "mounted", None) is True,
+                             "ocr_unavailable": getattr(sweep.ocr, "unavailable", None) is True,
+                             "special_kibo_enabled": bool(kibo_enabled),
+                             "special_kibo_failed": self.special_kibo_failed,
+                             "last_special_kibo_sample": None if kibo_sample is None else
+                             {"age_ms": round((start - kibo_sample[0]) * 1000),
+                              "hit": kibo_sample[1], "score": kibo_sample[2], "alerted": kibo_sample[3]},
+                             "paused_features": sorted(self.sampling_paused)},
+                recent_transitions=[
+                    {"ago_ms": round((start - observed) * 1000),
+                     **dict(zip(("state", "foreground", "visible", "matchable",
+                                 "circle_source", "hint"), values))}
+                    for observed, values in diagnostic_transitions],
+            )
+            self.diagnostic_snapshot = image, foreground, visible, metadata
             period = 1 if capture_state == "未找到游戏" else self.period
             self.stop.wait(max(0, period - (perf_counter()-start)))
 
@@ -635,6 +711,7 @@ class SweepSampler:
         self.auto_context = None
         self.coverage_generation = None
         self.ocr_notice = object()
+        self.mount_reported = None
         self.reset()
 
     def break_coverage(self):
@@ -678,19 +755,19 @@ class SweepSampler:
                     else self.capture.grab_client(region=exp))
             if crop is None:
                 self.auto.pending_puzzle = None
-                return
-            visible = has_exp_badge(crop) and read_exp(crop, self.ocr.recognize) is not None
-            started = self.auto.observe(now, visible, self.auto_fix[0] if fresh else None)
-            puzzle = self.auto.finish_puzzle(now)
-            if puzzle is not None:
-                self.events.put(("auto_done", (generation, puzzle[1], "puzzle_loot", now)))
-            event = self.auto.finish(now, next_episode=started)
-            if event and self.auto_start_fix is not None:
-                self.events.put(("auto_done", (generation, self.auto_start_fix, event[2], now)))
-                self.auto_start_fix = None
-            if started:
-                self.auto.start(now)
-                self.auto_start_fix = self.auto_fix[1]
+            else:
+                visible = has_exp_badge(crop) and read_exp(crop, self.ocr.recognize) is not None
+                started = self.auto.observe(now, visible, self.auto_fix[0] if fresh else None)
+                puzzle = self.auto.finish_puzzle(now)
+                if puzzle is not None:
+                    self.events.put(("auto_done", (generation, puzzle[1], "puzzle_loot", now)))
+                event = self.auto.finish(now, next_episode=started)
+                if event and self.auto_start_fix is not None:
+                    self.events.put(("auto_done", (generation, self.auto_start_fix, event[2], now)))
+                    self.auto_start_fix = None
+                if started:
+                    self.auto.start(now)
+                    self.auto_start_fix = self.auto_fix[1]
         if fresh and now >= self.next_pickup:
             self.next_pickup = now + TOAST_INTERVAL
             left = pickup_region(*size)
@@ -707,49 +784,84 @@ class SweepSampler:
                 if hint:
                     self.events.put(("auto_done", (generation, self.auto_fix[1], hint, now)))
 
-    def reset(self):
+    def reset(self, keep_mount=False):
+        """keep_mount：只是游戏暂时失去焦点（比如点了地图软件切页签）时保留骑乘状态，不回到步行。"""
         self.active = False
         self.anchor = None
         self.next_mount = self.next_catch = 0
-        self.mount.reset()
+        if not keep_mount:
+            self.mount.reset()
+            self.mount_reported = None
         self.catch.reset()
 
-    def sample(self, now, snapshot, fix, generation, recording=True):
-        if not recording or getattr(self.capture, "is_foreground", None) is False:
-            self.break_coverage()
-            if self.active:
-                self.reset()
+    def sample_mount(self, now, client, generation):
+        """游戏在前台且已定位时识别步行 / 骑乘；不需要开着「扫图」。结果变化时单独发给界面。"""
+        if now < self.next_mount:
             return
+        self.next_mount = now + MOUNT_SAMPLE_INTERVAL
+        viewport = getattr(self.capture, "viewport", None)
+        if getattr(self.capture, "cloud", False) is True and isinstance(viewport, tuple):
+            # 云游戏多为手机版界面：在游戏画面里看右下角按钮。
+            view = self.capture.grab_client(region=tuple(viewport))
+            state = detect_mobile_mount_state(view)
+            if state is None and view is not None:
+                state = detect_mount_state(view)
+        else:
+            state = self.read_pc_mount(client[2:])
+        if state is None:
+            return
+        mounted = self.mount.update(state).mounted
+        if mounted != self.mount_reported:
+            self.mount_reported = mounted
+            self.events.put(("mount_state", (generation, mounted)))
+
+    def read_pc_mount(self, size):
+        """电脑版：先认右侧文字（退出骑乘 / Space = 骑乘，开启骑乘轮盘 = 步行），认不出再看技能栏形状。"""
+        x, y, _, _ = region = mount_text_region(*size)
+        view = self.capture.grab_client(region=region)
+        if not isinstance(view, np.ndarray) or view.ndim != 3:
+            return None
+        if not self.ocr.unavailable:
+            # 文字读不出（地图、菜单、过场、遮挡）就保持上一状态；形状判断误报较多，只在 OCR 不可用时用。
+            for band in mount_text_bands(view, size[1]):
+                state = mount_from_text(self.ocr.recognize(band))
+                if state is not None:
+                    return state
+            if not self.ocr.unavailable:
+                return None
+        mx, my = mount_crop(*size)
+        return detect_mount_state(view[max(0, my - y):, max(0, mx - x):], size)
+
+    def sample(self, now, snapshot, fix, generation, recording=True):
         if self.reset_request is not None and self.reset_request.is_set():
             self.reset_request.clear()
             self.mount.reset()
+            self.mount_reported = None
             self.next_mount = 0
+        if getattr(self.capture, "is_foreground", None) is False:
+            self.break_coverage()
+            if self.active:
+                self.reset(keep_mount=True)
+            return
         hwnd, client, _ = snapshot
         context = hwnd, client[2:] if client else None, generation
         if context != self.context:
             self.context = context
             self.reset()
+        if fix is not None and client:
+            self.sample_mount(now, client, generation)
+        if not recording:
+            self.break_coverage()
+            if self.active:
+                self.reset(keep_mount=True)
+            return
         if not client or (fix is None and self.capture.character_keys() is None):
             if self.active:
-                self.reset()
+                self.reset(keep_mount=True)
             return
         self.active = True
         if fix is not None:
-            if recording and now >= self.next_mount:
-                self.next_mount = now + MOUNT_SAMPLE_INTERVAL
-                viewport = getattr(self.capture, "viewport", None)
-                if getattr(self.capture, "cloud", False) is True and isinstance(viewport, tuple):
-                    # 云游戏多为手机版界面：在游戏画面里看右下角按钮。
-                    view = self.capture.grab_client(region=tuple(viewport))
-                    state = detect_mobile_mount_state(view)
-                    if state is not None:
-                        self.mount.update(state)
-                else:
-                    hud = self.capture.grab_client(mount_only=True)
-                    state = detect_mount_state(hud, client[2:]) if hud is not None else None
-                    if state is not None:
-                        self.mount.update(state)
-            self.catch.reset()
+            self.catch.observe_absent()
             self.anchor = now, fix
             if recording:
                 self.coverage_generation = generation

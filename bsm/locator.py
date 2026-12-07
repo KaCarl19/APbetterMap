@@ -315,6 +315,7 @@ class Tracker:
         self.lose()
 
     def lose(self, *, preserve_global=True):
+        self.interrupted_anchor = None
         if not (preserve_global and self.provisional):
             self.candidate = self.temporal = None
             self.next_global = -math.inf
@@ -488,6 +489,13 @@ class Tracker:
     def step(self, frame, now):
         self.prepared_frame, self.prepared_clean = frame, None
         visible = frame is not None and minimap_visible(frame)
+        interrupted = self.interrupted_anchor
+        self.interrupted_anchor = None
+        if (frame is not None and not visible and self.matchable and self.anchor
+                and not self.provisional and self.last_fix == self.confirmed_fix):
+            interrupted = self.anchor
+        elif not visible:
+            interrupted = None
         if visible != self.visible:
             if not visible or self.visible is not None:
                 self.lose(preserve_global=False)
@@ -510,11 +518,24 @@ class Tracker:
             self.lose(preserve_global=False)
         self.fogged, self.matchable = fogged, matchable
         if not visible:
+            self.interrupted_anchor = interrupted
             return None, "小地图不可见", None
         if fogged:
             return None, FOG_STATE, None
         if not matchable:
             return None, "搜索中", None
+        # After one missing HUD frame, use the old position only as a search
+        # origin. Never publish it via the weak-tracking hold path.
+        if interrupted:
+            origin, captured = interrupted
+            dt = now - captured
+            if 0 < dt <= .5:
+                radius = 10 + MAX_SPEED * dt
+                hit = self.matcher.continuity(frame, origin, max(radius, RELOCK_BASE_RADIUS), **prepared)
+                if (locally_unique(hit, TRACK_SCORE)
+                        and math.hypot(hit.x-origin.x, hit.y-origin.y) <= radius):
+                    self.lock(hit, now)
+                    return hit, "已定位", "tracking"
         if self.anchor:
             previous, captured = self.anchor
             dt = now - captured
