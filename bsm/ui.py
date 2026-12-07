@@ -5,6 +5,7 @@ from itertools import chain
 import logging
 import math
 import os
+from pathlib import Path
 from queue import Empty
 from threading import Thread
 from time import perf_counter, time
@@ -36,9 +37,13 @@ from .store import (DRAW_COLORS, MAIN_OPACITY_MAX, MAIN_OPACITY_MIN, MAIN_OPACIT
                     MAX_POINTS, MAX_STROKES, REGION_LAYER_KEYS, ROUTE_EXTENSION, ROUTE_LIMIT_NOTICE, UserStore,
                     clamp_main_opacity, clamp_sweep_radius, merge_route_strokes, overlay_defaults,
                     copy_preset_strokes, decode_share_code, encode_share_code, load_route_presets,
-                    read_route_file, shown_route_presets, toggle_route_preset, write_route_file)
+                    read_route_file, shown_route_presets, toggle_route_preset, write_route_file,
+                    MARKER_EXTENSION, SAVED_ROUTE_LIMIT, decode_marker_code, delete_saved_route,
+                    encode_marker_code, merge_markers, read_marker_file, save_route_snapshot,
+                    shown_saved_routes, toggle_saved_route, write_marker_file)
 from .drawing import new_stroke
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
+from .version import VERSION
 from . import widgets
 from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, layer_groups, rounded,
                       px, rounded_coords)
@@ -82,6 +87,7 @@ DONE_FEEDBACK_MS = 2000
 AUTO_DONE_LABEL = "自动标记（宝箱/解谜/星律）"
 SPECIAL_KIBO_MESSAGE = "附近有特殊奇波"
 SPECIAL_KIBO_NOTICE_SECONDS = 6
+ALERT_SOUND_LIMIT = 5 * 1024 * 1024
 SPECIAL_KIBO_OPTIONS = (("special_kibo", "特殊奇波提醒"), ("special_kibo_sound", "提醒声音"))
 
 
@@ -118,6 +124,8 @@ class MapWindow:
         self.worker.game_window = GameWindowPreference(saved_window) if saved_window else None
         self.game_missing_since = None
         self.game_window_card = None
+        self.minimap_picker = None
+        self.minimap_shot_waiting = False
         self.sweep = SweepTracker.from_data(self.store.data["sweep"], store=self.store)
         self.catch_root = self.store.path.parent.parent
         self.catch_viewer = None
@@ -141,7 +149,7 @@ class MapWindow:
         self.special_kibo_until = 0
         self.overlay = OverlayWindow(root, self.store.data["overlay"], self.overlay_changed)
         self.overlay.presets = self.shown_presets
-        self.overlay.lines = self.shown_drawings
+        self.overlay.lines = lambda region: self.store.data["drawings"].get(region, ())
         self.overlay.coverage = self.explore_view
         self.overlay.spawn = self.spawn_view
         self.overlay.catches = self.visible_catches
@@ -225,8 +233,10 @@ class MapWindow:
             Pill(actions, lambda n=steps: self.adjust_zoom(n), label, compact=True).pack(side="left", padx=2)
         self.update_follow()
         appearance = ttk.Frame(top)
-        for icon, kind, tip in (("💾", "save", "存档：导出 / 导入进度"), ("⌨", "keys", "快捷键设置")):
-            button = Pill(appearance, lambda k=kind: self.toggle_quick_card(k), icon, compact=True)
+        self.quick_buttons = {}
+        for icon, kind, tip in (("💾", "save", "存档：导出 / 导入进度"), ("⌨", "keys", "快捷键和小地图位置")):
+            button = self.quick_buttons[kind] = Pill(appearance, lambda k=kind: self.toggle_quick_card(k), icon,
+                                                     compact=True)
             button.tip = tip
             button.pack(side="left", padx=(0, 4))
         self.lan_button = Pill(appearance, self.toggle_lan, "📱", compact=True)
@@ -327,8 +337,13 @@ class MapWindow:
         tk.Frame(status_bar, height=1, bg=C.BORDER).pack(fill="x")
         self.diagnostic_buttons = tk.Frame(status_bar, bg=C.STATUS)
         Pill(status_bar, self.save_diagnostic, "保存诊断", compact=True, background=C.STATUS).pack(side="right")
+        self.announcement_button = Pill(status_bar, self.open_announcement, "公告",
+                                        compact=True, background=C.STATUS)
+        self.announcement_button.pack(side="right")
         self.undo_marker_button = Pill(status_bar, self.undo_marker_delete, "撤销",
                                        compact=True, background=C.STATUS)
+        Pill(self.diagnostic_buttons, self.start_manual_minimap, "手动选择小地图",
+             background=C.STATUS).pack(side="left", padx=(0, px(4)))
         Pill(self.diagnostic_buttons, self.reset_minimap_calibration, "重置小地图校准",
              background=C.STATUS).pack(side="left")
         self.retry_tracking = Pill(status_bar, self.retry_worker, "重试定位", background=C.STATUS)
@@ -365,6 +380,7 @@ class MapWindow:
         self.canvas = tk.Canvas(body, background=C.CANVAS, highlightthickness=0)
         self.canvas.pack(side="right", fill="both", expand=True)
         self.notice_banner = None
+        self.announcement_card = None
         self.show_store_notice()
         self.build_assets_card()
         self.build_lan_card()
@@ -390,6 +406,7 @@ class MapWindow:
                             activeforeground=C.TEXT, relief="flat", borderwidth=1)
         self.menu.add_command(label="在此添加标记", command=self.add_here)
         c.bind("<Configure>", self.resize_canvas)
+        self.show_startup_announcement()
         c.bind("<MouseWheel>", self.wheel)
         c.bind("<ButtonPress-1>", self.press)
         c.bind("<ButtonRelease-1>", self.release)
@@ -482,6 +499,14 @@ class MapWindow:
                                       "＋ 在视图中心添加标记", kind="primary")
         self.add_marker_button.pack(fill="x", pady=(0, 8))
         Pill(self.marker_tab, self.clear_region_done, "清空本图完成记录", kind="danger").pack(fill="x", pady=(0, 8))
+        for buttons in (((self.copy_marker_code, "复制分享码"), (self.paste_marker_code, "粘贴分享码")),
+                        ((self.export_markers, "导出标记"), (self.import_markers, "导入标记"))):
+            row = ttk.Frame(self.marker_tab)
+            row.pack(fill="x", pady=(0, px(4)))
+            for command, label in buttons:
+                Pill(row, command, label, compact=True).pack(side="left", padx=(0, px(4)))
+        ttk.Label(self.marker_tab, text="分享本图的自定义标记；标记多时请用「导出标记」",
+                  style="Muted.TLabel", wraplength=px(250)).pack(anchor="w", pady=(0, 8))
         self.editor = ttk.Frame(self.marker_tab)
         self.marker_name = tk.StringVar()
         self.marker_field = SearchField(self.editor, self.marker_name, "标记名称")
@@ -568,7 +593,7 @@ class MapWindow:
             label.pack(side="left")
             Pill(row, lambda k=key: self.change_sweep_radius(k, SCAN_METERS_STEP), "+", compact=True).pack(side="left")
         # 移动方式：自动识别失灵（如飞行坐骑界面不同）时可手动指定；不保存，重启后回到自动。
-        self.move_mode, self.detected_mounted = "auto", False
+        self.move_mode, self.detected_mounted, self.mount_pending = "auto", False, False
         move = ttk.Frame(tab)
         move.pack(fill="x", pady=(4, 0))
         self.move_picker = Segmented(move, MOVE_MODES, self.set_move_mode, "auto", height=round(px(26)))
@@ -596,6 +621,17 @@ class MapWindow:
             self.special_kibo_buttons[key] = button
             button.update_label(label, self.store.data[key])
             button.pack(side="left", padx=(0, px(4)))
+        sound_menu = tk.Menu(reminders, tearoff=False, bg=C.FIELD, fg=C.TEXT,
+                             activebackground=C.SELECTED, activeforeground=C.TEXT)
+        sound_menu.add_command(label="选择 WAV 文件…", command=self.choose_alert_sound)
+        sound_menu.add_command(label="试听", command=self.play_alert_sound)
+        sound_menu.add_command(label="恢复默认提示音", command=self.reset_alert_sound)
+        self.alert_sound_button = Pill(reminders, lambda: sound_menu.tk_popup(
+            self.alert_sound_button.winfo_rootx(),
+            self.alert_sound_button.winfo_rooty() + self.alert_sound_button.winfo_height()),
+            "提示音", compact=True)
+        self.alert_sound_button.pack(side="left")
+        self.refresh_alert_sound_tip()
         self.sweep_list = self.make_list(tab, "暂无未扫点位")
 
 
@@ -605,8 +641,6 @@ class MapWindow:
         ttk.Label(tab, text="我的路线", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
         self.my_routes_info = ttk.Label(tab, style="Muted.TLabel", wraplength=px(250))
         self.my_routes_info.pack(anchor="w", pady=(0, 4))
-        self.my_routes_show = Pill(tab, self.toggle_drawings, "显示我的路线", compact=True)
-        self.my_routes_show.pack(anchor="w", pady=(0, 4))
         for buttons in (((self.toggle_draw_mode, "画线 / 编辑"), (self.import_route, "导入路线"),
                          (self.export_route, "导出路线")),
                         ((self.copy_route_share_code, "复制分享码"), (self.paste_route_share_code, "粘贴分享码"))):
@@ -619,17 +653,48 @@ class MapWindow:
                     self.route_draw_button = button
         ttk.Label(tab, text="短路线复制分享码；长路线请「导出路线」",
                   style="Muted.TLabel", wraplength=px(250)).pack(anchor="w", pady=(0, 8))
-        ttk.Label(tab, text="预设路线", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
-        ttk.Label(tab, text="点击路线名可叠加显示", style="Muted.TLabel",
-                  wraplength=px(250)).pack(anchor="w")
+        saved_head = self.saved_head = ttk.Frame(tab)
+        saved_head.pack(fill="x")
+        ttk.Label(saved_head, text="保存的路线", font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+        Pill(saved_head, self.begin_save_route, "＋ 保存当前路线", compact=True).pack(side="right")
+        # 保存 / 重命名时出现的名称输入框
+        self.saved_editor = ttk.Frame(tab)
+        self.saved_name = tk.StringVar()
+        self.saved_field = SearchField(self.saved_editor, self.saved_name, "路线名称")
+        self.saved_field.icon.configure(text="✎")
+        self.saved_field.pack(fill="x", pady=(px(4), px(4)))
+        self.saved_field.entry.bind("<Return>", lambda _: self.commit_saved_name())
+        self.saved_field.entry.bind("<Escape>", lambda _: self.cancel_saved_name())
+        editor_buttons = ttk.Frame(self.saved_editor)
+        editor_buttons.pack(fill="x")
+        Pill(editor_buttons, self.commit_saved_name, "保存", kind="primary", compact=True).pack(side="left")
+        Pill(editor_buttons, self.cancel_saved_name, "取消", compact=True).pack(side="left", padx=px(4))
+        self.saved_editing = None  # ("new", 区域) 或 ("rename", 区域, 路线 id)
+        self.saved_info = ttk.Label(tab, style="Muted.TLabel", wraplength=px(250))
+        self.saved_info.pack(anchor="w", pady=(px(2), px(2)))
+        # 保存的路线和预设路线放在同一个滚动列表里，小窗口也放得下
         self.preset_canvas, scrollbar = self.scroll_canvas(tab)
         scrollbar.pack(side="right", fill="y")
         self.preset_canvas.pack(fill="both", expand=True)
-        self.preset_rows = tk.Frame(self.preset_canvas, bg=C.FIELD)
-        window = self.preset_canvas.create_window(0, 0, window=self.preset_rows, anchor="nw")
+        self.saved_canvas = self.preset_canvas
+        inner = tk.Frame(self.preset_canvas, bg=C.FIELD)
+        window = self.preset_canvas.create_window(0, 0, window=inner, anchor="nw")
         self.preset_canvas.bind("<Configure>", lambda event: self.preset_canvas.itemconfigure(window, width=event.width))
-        self.preset_rows.bind("<Configure>", lambda _: self.preset_canvas.configure(
+        inner.bind("<Configure>", lambda _: self.preset_canvas.configure(
             scrollregion=self.preset_canvas.bbox("all")))
+        self.saved_rows = tk.Frame(inner, bg=C.FIELD)
+        self.saved_rows.pack(fill="x", pady=(px(2), px(6)))
+        heading = tk.Frame(inner, bg=C.FIELD, padx=px(4))
+        heading.pack(fill="x")
+        tk.Label(heading, text="预设路线", font=("Microsoft YaHei UI", 10, "bold"), bg=C.FIELD,
+                 fg=C.TEXT).pack(side="left")
+        tk.Label(heading, text="点击路线名可叠加显示", font=widgets.FONT, bg=C.FIELD,
+                 fg=C.MUTED).pack(side="left", padx=px(6))
+        self.preset_rows = tk.Frame(inner, bg=C.FIELD)
+        self.preset_rows.pack(fill="x")
+        for widget in (inner, heading, *heading.winfo_children(), self.saved_rows, self.preset_rows):
+            widget.bind("<MouseWheel>", lambda event: self.scroll_canvas_by_wheel(self.preset_canvas, event))
+        self.saved_ui_key = None
 
     def scroll_canvas(self, parent):
         canvas = tk.Canvas(parent, bg=C.FIELD, highlightthickness=1, highlightbackground=C.BORDER,
@@ -649,26 +714,179 @@ class MapWindow:
 
     def refresh_routes_ui(self):
         count = len(self.store.data["drawings"].get(self.region, ()))
-        visible = self.store.data.get("show_drawings", {}).get(self.region, False)
         self.my_routes_info.configure(
-            text=f"本图 {count} 条 · {'已显示' if visible else '已隐藏'}" if count else "本图还没有路线")
-        self.my_routes_show.update_label("显示我的路线", visible)
+            text=f"本图 {count} 条" if count else "本图还没有路线")
+        self.refresh_saved_rows()
         self.refresh_preset_rows()
 
-    def shown_drawings(self, region):
-        if not self.store.data.get("show_drawings", {}).get(region, False):
-            return ()
-        return self.store.data["drawings"].get(region, ())
+    def shown_presets(self, region):
+        return (shown_route_presets(getattr(self, "route_presets", {}), self.store.data, region)
+                + shown_saved_routes(self.store.data, region))
 
-    def toggle_drawings(self):
-        visibility = self.store.data.setdefault("show_drawings", {})
-        visible = visibility[self.region] = not visibility.get(self.region, False)
-        if not visible and getattr(self, "draw_mode", None):
-            self.set_draw_mode(None)
+    # —— 保存的路线 ——
+    def saved_routes(self, region=None):
+        return self.store.data["saved_routes"].get(region or self.region, [])
+
+    def find_saved_route(self, region, route_id):
+        return next((entry for entry in self.saved_routes(region) if entry["id"] == route_id), None)
+
+    def begin_save_route(self):
+        if not self.drawings(self.region):
+            self.status.set("本图还没有路线，先用「画线 / 编辑」画好再保存")
+            return
+        if len(self.saved_routes()) >= SAVED_ROUTE_LIMIT:
+            self.status.set(f"本图已保存 {SAVED_ROUTE_LIMIT} 条路线，请先删除一些")
+            return
+        self.open_saved_editor(("new", self.region), f"我的路线 {len(self.saved_routes()) + 1}")
+
+    def rename_saved_route(self, entry):
+        self.open_saved_editor(("rename", entry["region"], entry["id"]), entry["name"])
+
+    def open_saved_editor(self, editing, name):
+        self.saved_editing = editing
+        self.saved_name.set(name)
+        self.saved_editor.pack(fill="x", after=self.saved_head)
+        self.saved_field.entry.focus_set()
+        self.saved_field.entry.selection_range(0, "end")
+
+    def cancel_saved_name(self):
+        self.saved_editing = None
+        self.saved_editor.pack_forget()
+
+    def commit_saved_name(self):
+        editing = self.saved_editing
+        if editing is None:
+            return
+        name = self.saved_name.get()
+        data = self.store.data
+        before = deepcopy((data["saved_routes"], data["shown_saved"]))
+        try:
+            if editing[0] == "new":
+                region = editing[1]
+                entry = save_route_snapshot(data, region, name, self.drawings(region))
+                data["shown_saved"].setdefault(region, [])
+                notice = f"已保存路线「{entry['name']}」（{len(entry['strokes'])} 条线）"
+            else:
+                _, region, route_id = editing
+                entry = self.find_saved_route(region, route_id)
+                from .store import clean_saved_name
+                clean = clean_saved_name(name)
+                if entry is None:
+                    raise ValueError("路线已不存在")
+                if not clean:
+                    raise ValueError("名称不能为空")
+                entry["name"] = clean
+                notice = f"已重命名为「{clean}」"
+            self.store.save()
+        except ValueError as error:
+            data["saved_routes"], data["shown_saved"] = before
+            self.status.set(str(error))
+            return
+        except OSError as error:
+            data["saved_routes"], data["shown_saved"] = before
+            self.status.set(f"保存失败：{error}")
+            return
+        self.cancel_saved_name()
+        self.saved_ui_key = None
+        self.refresh_routes_ui()
+        self.status.set(notice)
+
+    def toggle_saved(self, route_id):
+        toggle_saved_route(self.store.data, self.region, route_id)
+        self.saved_routes_changed()
+
+    def saved_routes_changed(self):
+        try:
+            self.store.save()
+        except OSError as error:
+            self.tracking_notice(f"保存失败：{error}")
+        self.saved_ui_key = None
+        self.refresh_saved_rows()
+        self.sweep_lan_key = None
+        self.preset_map_cache = None
         self.drawings_changed()
 
-    def shown_presets(self, region):
-        return shown_route_presets(getattr(self, "route_presets", {}), self.store.data, region)
+    def delete_saved(self, entry):
+        if not messagebox.askyesno("删除保存的路线", f"删除「{entry['name']}」？本图画的线不受影响。",
+                                   parent=self.root):
+            return
+        removed = delete_saved_route(self.store.data, entry["region"], entry["id"])
+        if removed is not None:
+            self.saved_routes_changed()
+            self.status.set(f"已删除保存的路线「{entry['name']}」")
+
+    def share_saved(self, entry):
+        try:
+            code = encode_share_code(entry["region"], entry["strokes"], name=entry["name"])
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        self.write_route_clipboard(code)
+
+    def export_saved(self, entry):
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="导出路线", initialfile=f"{entry['name']}{ROUTE_EXTENSION}",
+            defaultextension=ROUTE_EXTENSION, filetypes=[("路线文件", f"*{ROUTE_EXTENSION}")])
+        if not path:
+            return
+        try:
+            write_route_file(path, entry["region"], entry["strokes"], name=entry["name"])
+        except OSError:
+            self.status.set("导出路线失败，请换个位置再试")
+        except ValueError as error:
+            self.status.set(f"导出路线失败：{error}")
+        else:
+            self.status.set(f"已导出「{entry['name']}」")
+
+    def refresh_saved_rows(self):
+        entries = self.saved_routes()
+        shown = tuple(self.store.data["shown_saved"].get(self.region, ()))
+        key = self.region, shown, tuple((e["id"], e["name"], len(e["strokes"])) for e in entries)
+        if key == self.saved_ui_key:
+            return
+        self.saved_ui_key = key
+        self.saved_info.configure(
+            text=f"本图 {len(entries)} 条，点名称叠加显示" if entries
+            else "画好路线后点「保存当前路线」，以后可随时显示、分享或载入编辑")
+        for widget in self.saved_rows.winfo_children():
+            widget.destroy()
+        if not entries:
+            ttk.Label(self.saved_rows, text="还没有保存的路线", style="Muted.TLabel").pack(anchor="w", padx=px(4))
+        for entry in entries:
+            selected = entry["id"] in shown
+            background = C.SELECTED if selected else C.PANEL
+            row = tk.Frame(self.saved_rows, bg=background, highlightthickness=1,
+                           highlightbackground=C.BORDER, padx=px(6), pady=px(3))
+            row.pack(fill="x", padx=px(3), pady=px(2))
+            title = tk.Label(row, text=("✓ " if selected else "") + entry["name"],
+                             font=("Microsoft YaHei UI", 10, "bold"), bg=background, fg=C.TEXT,
+                             cursor="hand2", wraplength=px(252), takefocus=True, anchor="w", justify="left")
+            title.pack(anchor="w")
+            detail = tk.Label(row, text=f"{len(entry['strokes'])} 条线" + (f" · {entry['created']}" if entry["created"] else ""),
+                              bg=background, fg=C.MUTED, cursor="hand2", wraplength=px(252))
+            detail.pack(anchor="w")
+
+            def highlight(active, widgets=(row, title, detail), selected=selected):
+                fill = C.HOVER if active else C.SELECTED if selected else C.PANEL
+                for widget in widgets:
+                    widget.configure(bg=fill)
+
+            for widget in (row, title, detail):
+                widget.bind("<Enter>", lambda _, paint=highlight: paint(True))
+                widget.bind("<Leave>", lambda _, paint=highlight: paint(False))
+                widget.bind("<MouseWheel>", lambda event: self.scroll_canvas_by_wheel(self.saved_canvas, event))
+                widget.bind("<Button-1>", lambda _, value=entry["id"]: self.toggle_saved(value))
+            title.bind("<Return>", lambda _, value=entry["id"]: self.toggle_saved(value))
+            if not selected:
+                continue
+            for actions_spec in ((("载入编辑", self.copy_preset_to_mine), ("重命名", self.rename_saved_route),
+                                  ("删除", self.delete_saved)),
+                                 (("复制分享码", self.share_saved), ("导出", self.export_saved))):
+                actions = tk.Frame(row, bg=background)
+                actions.pack(fill="x", pady=(px(2), 0))
+                for label, command in actions_spec:
+                    Pill(actions, lambda value=entry, command=command: command(value), label, compact=True,
+                         kind="danger" if label == "删除" else "normal").pack(side="left", padx=(0, px(4)))
 
     def refresh_preset_rows(self):
         shown = tuple(self.store.data["shown_presets"].get(self.region, ()))
@@ -732,7 +950,6 @@ class MapWindow:
         added = copy_preset_strokes(current, preset)
         if added:
             current.extend(added)
-            self.store.data.setdefault("show_drawings", {})[region] = True
             self.remember_drawing(("import", region, {region: {stroke["id"] for stroke in added}}))
             self.drawings_changed()
         notice = f"已复制 {len(added)} 条"
@@ -844,9 +1061,17 @@ class MapWindow:
         return {"foot": False, "mount": True}.get(self.move_mode, self.detected_mounted)
 
     def refresh_move_info(self):
+        if self.move_mode == "auto" and getattr(self, "mount_pending", False):
+            self.move_info.configure(text="当前：识别中…（切回游戏后自动识别）")
+            return
         state = "骑乘" if self.effective_mounted() else "步行"
         source = "自动识别" if self.move_mode == "auto" else "手动"
         self.move_info.configure(text=f"当前：{state}（{source}）")
+
+    def update_detected_mount(self, mounted):
+        self.mount_pending = False
+        self.detected_mounted = mounted
+        self.refresh_move_info()
 
     def set_move_mode(self, mode):
         self.move_mode = mode
@@ -854,12 +1079,13 @@ class MapWindow:
         self.refresh_move_info()
 
     def redetect_mount(self):
-        self.detected_mounted = False
+        # 不先假设成步行：等游戏回到前台、看清右下角按键后再更新（期间扫图沿用上一次的结果）。
+        self.mount_pending = True
         reset = getattr(self.worker, "mount_reset", None)
         if reset is not None:
             reset.set()
         self.set_move_mode("auto")
-        self.status.set("正在重新识别步行 / 骑乘…")
+        self.status.set("正在重新识别步行 / 骑乘，切回游戏画面即可")
 
     def change_sweep_radius(self, key, delta):
         current = getattr(self.sweep, key)
@@ -1791,6 +2017,91 @@ class MapWindow:
         self.rebuild_filters()
         self.refresh_nearby()
 
+    # —— 自定义标记分享 / 导入导出 ——
+    def copy_marker_code(self):
+        try:
+            code = encode_marker_code(self.region, self.store.markers(self.region))
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(code)
+        except tk.TclError:
+            self.status.set("无法写入剪贴板")
+        else:
+            self.status.set(f"已复制 {len(self.store.markers(self.region))} 个标记的分享码")
+
+    def paste_marker_code(self):
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            text = ""
+        try:
+            incoming = decode_marker_code(text)
+        except ValueError:
+            self.status.set("剪贴板里没有有效的标记分享码（以 APBM1: 开头），请先复制完整的分享码")
+            return
+        self.import_marker_items(*incoming)
+
+    def export_markers(self):
+        markers = self.store.markers(self.region)
+        if not markers:
+            self.status.set("本图没有自定义标记")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="导出标记", initialfile=f"{REGIONS[self.region]}标记{MARKER_EXTENSION}",
+            defaultextension=MARKER_EXTENSION, filetypes=[("标记文件", f"*{MARKER_EXTENSION}")])
+        if not path:
+            return
+        try:
+            write_marker_file(path, self.region, markers)
+        except OSError:
+            self.status.set("导出标记失败，请换个位置再试")
+        except ValueError as error:
+            self.status.set(f"导出标记失败：{error}")
+        else:
+            self.status.set(f"已导出 {len(markers)} 个标记")
+
+    def import_markers(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, title="导入标记",
+            filetypes=[("标记文件", f"*{MARKER_EXTENSION}"), ("JSON 文件", "*.json"), ("分享码文本", "*.txt")])
+        if not path:
+            return
+        try:
+            incoming = read_marker_file(path)
+        except OSError:
+            self.status.set("导入标记失败：无法读取文件")
+            return
+        except ValueError as error:
+            self.status.set(f"导入标记失败：{error}")
+            return
+        self.import_marker_items(*incoming)
+
+    def import_marker_items(self, region, items):
+        if region != self.region:
+            name = REGIONS[region]
+            if not messagebox.askyesno("导入标记", f"这是{name}的标记，要切换到{name}并导入吗？", parent=self.root):
+                return
+            self.region_picker.set(region)
+            self.choose(region)
+        entries = self.store.markers(region)
+        added, duplicates = merge_markers(entries, items)
+        if added:
+            entries.extend(added)
+            try:
+                self.store.save()
+            except OSError as error:
+                del entries[len(entries) - len(added):]
+                self.tracking_notice(f"保存失败：{error}")
+                return
+            self.refresh_extras()
+        notice = f"已导入 {len(added)} 个标记"
+        if duplicates:
+            notice += f"，{duplicates} 个重复已跳过"
+        self.status.set(notice)
+
     def add_here(self):
         self.edit_marker(*self.context_coords)
 
@@ -1891,6 +2202,224 @@ class MapWindow:
         self.refresh_extras()
         self.status.set(f"已恢复标记「{entry['name']}」")
         return "break"
+
+    def show_startup_announcement(self):
+        if not self.store.data.get("onboarding_done"):
+            # 第一次打开先看新手提示，看完（或跳过）再弹公告
+            self.root.after(800, self.start_tour)
+            return
+        if self.store.data.get("dismissed_announcement_version") == VERSION:
+            return
+        self.open_announcement()
+
+    # —— 新手提示 ——
+    def tour_steps(self):
+        """(标题, 说明, 目标控件, 要切到的页签)。"""
+        return (
+            ("欢迎使用蓝原更好的地图", "打开游戏并保持左上角小地图可见，软件会自动定位并显示你的位置。"
+             "下面用几步介绍各个功能在哪里，随时可以点「跳过」。", None, None),
+            ("选择地图", "默认「自动」跟着你所在的地图切换；也可以手动选新芽山谷、弗利斯城邦或夏露露村。",
+             self.region_picker, None),
+            ("跟随角色", "拖动地图会暂停跟随；点这里或按 F 回到角色位置。旁边的 − / + 缩放地图。",
+             self.follow_button, None),
+            ("图层", "侧栏「图层」页：按分类显示 / 隐藏点位，隐藏已完成的点（H），开关区域边界和地名。",
+             self.tab_bar, "layers"),
+            ("搜索和附近", "「搜索」按名称或分类找点位；「附近」列出角色周围还没完成的点位，点一下跳过去。",
+             self.tab_bar, "search"),
+            ("标记", "「标记」页：在地图上右键或点「＋ 在视图中心添加标记」加自己的标记；"
+             "可以复制分享码发给别人，或导出 / 导入标记文件。", self.tab_bar, "markers"),
+            ("刷奇波", "「刷奇波」页：记录今天跑过的范围（北京时间 04:00 清空），自动识别步行 / 骑乘，"
+             "特殊奇波提醒可以换成自己的提示音。", self.tab_bar, "sweep"),
+            ("路线", "「路线」页：画线、保存路线并起名、复制分享码；还有内置的预设扫图路线，点名称叠加显示。",
+             self.tab_bar, "routes"),
+            ("画线", "点「✏ 画线」后按住左键在地图上画跟跑路线，按住 Shift 画直线，Ctrl+Z 撤销。",
+             self.draw_button, None),
+            ("悬浮窗", "单屏玩家可以开悬浮小地图，叠在游戏上显示，不抢焦点；Ctrl+Alt+M 显示 / 隐藏。",
+             self.overlay_button, None),
+            ("手机查看", "同一局域网下用手机扫码，在手机上看实时位置和标记。", self.lan_button, None),
+            ("存档", "导出 / 导入进度（完成记录、标记、路线、保存的路线），换电脑或重装不丢进度。",
+             self.quick_buttons["save"], None),
+            ("快捷键和小地图位置", "设置快捷键；小地图找不到或找错时，在这里「手动选择小地图」框选位置。",
+             self.quick_buttons["keys"], None),
+            ("遇到问题", "状态栏右下角：「公告」里有反馈 QQ 群，「保存诊断」生成诊断文件方便反馈。"
+             "新手提示以后可以在「公告」里重新打开。", self.announcement_button, None),
+        )
+
+    def start_tour(self, _event=None):
+        self.close_tour(finished=False, save=False)
+        if self.announcement_card is not None:
+            self.announcement_card.destroy()
+            self.announcement_card = None
+        self.tour_index = 0
+        card = self.tour_card = self.floating_card()
+        header = tk.Frame(card, bg=C.CARD_ELEVATED)
+        header.pack(fill="x")
+        self.tour_step_label = tk.Label(header, bg=C.CARD_ELEVATED, fg=C.MUTED, font=widgets.FONT)
+        self.tour_step_label.pack(side="right")
+        self.tour_title = tk.Label(header, bg=C.CARD_ELEVATED, fg=C.TEXT, anchor="w",
+                                   font=("Microsoft YaHei UI", 12, "bold"))
+        self.tour_title.pack(side="left", fill="x", expand=True)
+        self.tour_text = tk.Label(card, bg=C.CARD_ELEVATED, fg=C.TEXT, font=widgets.FONT, justify="left",
+                                  anchor="w")
+        self.tour_text.pack(fill="x", pady=(px(6), px(10)))
+        footer = tk.Frame(card, bg=C.CARD_ELEVATED)
+        footer.pack(fill="x")
+        Pill(footer, self.skip_tour, "跳过新手提示", compact=True,
+             background=C.CARD_ELEVATED).pack(side="left")
+        self.tour_next = Pill(footer, lambda: self.tour_move(1), "下一步", kind="primary", compact=True,
+                              background=C.CARD_ELEVATED)
+        self.tour_next.pack(side="right")
+        self.tour_back = Pill(footer, lambda: self.tour_move(-1), "上一步", compact=True,
+                              background=C.CARD_ELEVATED)
+        self.tour_back.pack(side="right", padx=px(4))
+        self.tour_marks = [tk.Frame(self.root, bg=C.ACCENT) for _ in range(4)]
+        self.show_tour_step()
+
+    def show_tour_step(self):
+        steps = self.tour_steps()
+        title, text, target, tab = steps[self.tour_index]
+        if tab is not None:
+            self.ensure_sidebar()
+            self.show_tab(tab)
+        self.tour_target = target
+        self.tour_title.configure(text=title)
+        self.tour_text.configure(text=text)
+        self.tour_step_label.configure(text=f"{self.tour_index + 1} / {len(steps)}")
+        self.tour_back.set_enabled(self.tour_index > 0)
+        self.tour_next.update_label("完成" if self.tour_index == len(steps) - 1 else "下一步")
+        self.place_tour()
+        self.tour_next.focus_set()
+
+    def place_tour(self):
+        card = getattr(self, "tour_card", None)
+        if card is None or not card.winfo_exists():
+            return
+        width = max(1, min(round(px(400)), self.canvas.winfo_width() - round(px(16))))
+        self.tour_text.configure(wraplength=max(1, width - round(px(28))))
+        card.place(relx=.5, rely=1.0, y=-round(px(12)), anchor="s", width=width)
+        card.lift()
+        target = self.tour_target
+        for mark in self.tour_marks:
+            mark.place_forget()
+        if target is None or not target.winfo_ismapped():
+            return
+        self.root.update_idletasks()
+        x = target.winfo_rootx() - self.root.winfo_rootx()
+        y = target.winfo_rooty() - self.root.winfo_rooty()
+        w, h, t = target.winfo_width(), target.winfo_height(), max(2, round(px(2)))
+        pad = t + 1
+        x, y, w, h = x - pad, y - pad, w + 2 * pad, h + 2 * pad
+        for mark, geometry in zip(self.tour_marks, ((x, y, w, t), (x, y + h - t, w, t),
+                                                    (x, y, t, h), (x + w - t, y, t, h))):
+            mark.place(x=geometry[0], y=geometry[1], width=geometry[2], height=geometry[3])
+            mark.tk.call("raise", mark._w)
+
+    def tour_move(self, step):
+        index = self.tour_index + step
+        if index >= len(self.tour_steps()):
+            self.close_tour(finished=True)
+            return
+        self.tour_index = max(0, index)
+        self.show_tour_step()
+
+    def skip_tour(self):
+        self.close_tour(finished=False)
+
+    def close_tour(self, finished=False, save=True):
+        card = getattr(self, "tour_card", None)
+        if card is None:
+            return
+        self.tour_card = None
+        card.destroy()
+        for mark in self.tour_marks:
+            mark.destroy()
+        self.tour_marks = []
+        if save:
+            first = not self.store.data.get("onboarding_done")
+            self.store.data["onboarding_done"] = True
+            self.schedule_save()
+            self.status.set("新手提示已完成，可在「公告」里重新打开" if finished
+                            else "已跳过新手提示，可在「公告」里重新打开")
+            if first and self.store.data.get("dismissed_announcement_version") != VERSION:
+                self.open_announcement()
+
+    def open_announcement(self):
+        if self.announcement_card is not None:
+            self.announcement_card.lift()
+            return
+        card = self.announcement_card = ttk.Frame(self.canvas, padding=(px(14), px(10)), relief="solid")
+        ttk.Label(card, text=f"新版公告 · v{VERSION}",
+                  font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
+        actions = ttk.Frame(card)
+        actions.pack(side="bottom", fill="x")
+        content = ttk.Frame(card)
+        content.pack(fill="both", expand=True, pady=(px(8), px(10)))
+        scroll = ttk.Scrollbar(content, orient="vertical")
+        message = tk.Text(content, height=9, width=1, wrap="word", borderwidth=0,
+                          bg=C.CARD_ELEVATED, fg=C.TEXT, font=widgets.FONT,
+                          padx=px(6), pady=px(4), yscrollcommand=scroll.set)
+        scroll.configure(command=message.yview)
+        scroll.pack(side="right", fill="y")
+        message.pack(side="left", fill="both", expand=True)
+
+        def scroll_announcement(event):
+            if event.delta:
+                lines = max(1, abs(event.delta) // 120) * 3
+                message.yview_scroll(-lines if event.delta > 0 else lines, "units")
+            return "break"
+
+        for widget in (card, content, message, scroll, actions):
+            widget.bind("<MouseWheel>", scroll_announcement)
+        message.tag_configure("group", font=("Microsoft YaHei UI", 15, "bold"), foreground=C.ACCENT,
+                              spacing1=px(2), spacing3=px(2))
+        message.tag_configure("group_hint", foreground=C.MUTED)
+        message.tag_configure("heading", font=("Microsoft YaHei UI", 10, "bold"), spacing1=px(4))
+        message.insert("end", "反馈 QQ 群 697437136\n", "group")
+        message.insert("end", "遇到问题请进群反馈，注明软件版本、游戏渠道、窗口模式和复现步骤。"
+                              "可随时点击底部「保存诊断」并附上文件，发送前请检查个人信息。\n\n", "group_hint")
+        for heading, lines in (
+                ("更新内容", (
+                    "手动选择小地图支持云游戏和任何手动选择的窗口，按窗口大小保存，最大化 / 还原后自动换算。",
+                    "（1.8.0）新增新手提示：第一次打开时逐步介绍各个功能在哪里，可随时跳过，之后在公告里重新打开。",
+                    "可以手动选择小地图位置：顶栏「⌨」→「手动选择小地图」，在游戏截图上框住小地图，按分辨率保存。",
+                    "「路线」页可以把画好的路线保存并起名，保存的路线和预设路线显示在同一个列表里，可显示、载入编辑、分享、导出。",
+                    "特殊奇波提醒可以换成自己的提示音（WAV）。",
+                    "「标记」页新增标记分享码和导入 / 导出标记文件。",
+                    "（1.7.9）步行 / 骑乘识别改为优先认字，适配各种分辨率，切页签不再卡住。")),
+                ("可能仍存在的问题", (
+                    "部分网页云玩或独占全屏可能仍无法定位。",
+                    "抓捕结算文字、宝箱自动标记和特殊奇波提醒在特效或遮挡下仍可能漏检。")),
+                ("待实机验证", (
+                    "带鱼屏与悬浮窗相邻时的校准，以及传送、抓捕结算和退出小游戏后的恢复时间。",
+                    "手动选择小地图在各种分辨率、界面缩放和云游戏窗口下的效果；飞行坐骑和云玩渠道的步行 / 骑乘切换。"))):
+            message.insert("end", heading + "\n", "heading")
+            message.insert("end", "".join(f"• {line}\n" for line in lines) + "\n")
+        message.delete("end-3c", "end-1c")  # 去掉最后一节后多余的空行
+        message.configure(state="disabled")
+        hidden_version = self.store.data.get("dismissed_announcement_version")
+        hide = tk.BooleanVar(master=card, value=hidden_version == VERSION)
+        ttk.Checkbutton(actions, text="本版本以后不再显示", variable=hide).pack(side="left")
+
+        def close():
+            if hide.get():
+                self.store.data["dismissed_announcement_version"] = VERSION
+                self.schedule_save()
+            elif hidden_version == VERSION:
+                self.store.data["dismissed_announcement_version"] = ""
+                self.schedule_save()
+            self.announcement_card = None
+            card.destroy()
+
+        Pill(actions, close, "知道了", compact=True).pack(side="right")
+        Pill(actions, lambda: (close(), self.start_tour()), "新手提示", compact=True).pack(side="right", padx=px(4))
+        self.place_announcement()
+
+    def place_announcement(self):
+        card = self.announcement_card
+        available = self.canvas.winfo_height()
+        requested = card.winfo_reqheight()
+        height = min(requested, max(1, available - px(12))) if min(available, requested) > 1 else ""
+        card.place(relx=.5, rely=.5, relwidth=.94, height=height, anchor="center")
 
     def show_store_notice(self):
         if self.store.notice and self.notice_banner is None:
@@ -2043,8 +2572,6 @@ class MapWindow:
             self.trail.clear()
             self.cancel_marker()
             self.select_point(None)
-            if getattr(self, "draw_mode", None):
-                self.set_draw_mode(self.draw_mode)
             self.refresh_extras()
 
     # 夏露露村是建筑密集的小村子，同样缩放下显得太小；第一次进入时默认放大一些。
@@ -2293,6 +2820,8 @@ class MapWindow:
     def close_floating_card(self, _=None):
         cards = (
             (self.game_window_card, self.close_game_window_card),
+            (self.minimap_picker, self.close_minimap_picker),
+            (getattr(self, "tour_card", None), self.skip_tour),
             (self.catch_viewer, self.close_catch_viewer),
             (self.route_share_card, self.close_route_share_card),
             (getattr(self, "completed_share_card", None), self.close_completed_share_card),
@@ -2330,6 +2859,10 @@ class MapWindow:
             wraplength=max(1, event.width - 30)))
 
     def resize_canvas(self, _):
+        if getattr(self, "tour_card", None) is not None:
+            self.root.after_idle(self.place_tour)
+        if getattr(self, "announcement_card", None) is not None:
+            self.place_announcement()
         if getattr(self, "quick_card_open", None):
             self.place_quick_card(self.quick_cards[self.quick_card_open])
         if self.route_share_card is not None:
@@ -2540,6 +3073,16 @@ class MapWindow:
                 text(card, variable=notice, muted=True).pack(anchor="w")
             text(card, "主窗口里选中点位后按空格也能标记完成", muted=True).pack(anchor="w", pady=(6, 0))
             self.add_auto_done_button(card, C.CARD_ELEVATED).pack(anchor="w", pady=(6, 0))
+            tk.Frame(card, height=1, bg=C.BORDER).pack(fill="x", pady=(px(10), px(6)))
+            text(card, "小地图位置").pack(anchor="w")
+            text(card, "自动找不到或找错小地图时，可以在游戏截图上手动框选（按窗口大小保存；云游戏和手动选择的窗口也能用）",
+                 muted=True).pack(anchor="w")
+            line = tk.Frame(card, bg=C.CARD_ELEVATED)
+            line.pack(fill="x", pady=(4, 0))
+            Pill(line, done(self.start_manual_minimap), "手动选择小地图", compact=True,
+                 background=C.CARD_ELEVATED).pack(side="left")
+            Pill(line, done(self.reset_minimap_calibration), "恢复自动识别", compact=True,
+                 background=C.CARD_ELEVATED).pack(side="left", padx=px(4))
         return card
 
     def open_overlay_card(self):
@@ -2765,11 +3308,91 @@ class MapWindow:
         self.tracking_notice(SPECIAL_KIBO_MESSAGE)
         self.overlay.show_toast(SPECIAL_KIBO_MESSAGE, deadline)
         if self.store.data["special_kibo_sound"]:
+            self.play_alert_sound()
+
+    # —— 自定义提示音 ——
+    def alert_sound_dir(self):
+        return Path(self.store.path).parent / "sounds"
+
+    def alert_sound_path(self):
+        name = self.store.data.get("alert_sound")
+        return self.alert_sound_dir() / name if name else None
+
+    def refresh_alert_sound_tip(self):
+        button = getattr(self, "alert_sound_button", None)
+        if button is not None:
+            button.tip = ("特殊奇波提醒声音：自定义 WAV" if self.alert_sound_path()
+                          else "特殊奇波提醒声音：系统默认（可换成自己的 WAV）")
+
+    def play_alert_sound(self):
+        try:
+            import winsound
+        except ImportError:
+            return
+        path = self.alert_sound_path()
+        if path is not None and path.is_file():
             try:
-                import winsound
-                winsound.MessageBeep(winsound.MB_OK)
-            except (ImportError, RuntimeError):
-                logging.debug("无法播放特殊奇波提醒声音", exc_info=True)
+                winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+                return
+            except RuntimeError:
+                logging.warning("无法播放自定义提示音，改用默认提示音", exc_info=True)
+        try:
+            winsound.MessageBeep(winsound.MB_OK)
+        except RuntimeError:
+            logging.debug("无法播放特殊奇波提醒声音", exc_info=True)
+
+    def choose_alert_sound(self):
+        path = filedialog.askopenfilename(parent=self.root, title="选择提示音（WAV）",
+                                          filetypes=[("WAV 音频", "*.wav")])
+        if not path:
+            return
+        try:
+            with open(path, "rb") as file:
+                content = file.read(ALERT_SOUND_LIMIT + 1)
+        except OSError:
+            self.status.set("无法读取这个音频文件")
+            return
+        if len(content) > ALERT_SOUND_LIMIT:
+            self.status.set("提示音文件太大，请选择 5 MB 以内的 WAV")
+            return
+        if len(content) < 44 or content[:4] != b"RIFF" or content[8:12] != b"WAVE":
+            self.status.set("只支持 WAV 格式的提示音")
+            return
+        import uuid
+        folder = self.alert_sound_dir()
+        name = f"custom-{uuid.uuid4().hex[:8]}.wav"
+        previous = self.alert_sound_path()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(content)
+            self.store.data["alert_sound"] = name
+            self.store.save()
+        except OSError as error:
+            self.store.data["alert_sound"] = previous.name if previous else ""
+            (folder / name).unlink(missing_ok=True)
+            self.status.set(f"保存提示音失败：{error}")
+            return
+        if previous is not None:
+            previous.unlink(missing_ok=True)
+        self.refresh_alert_sound_tip()
+        self.status.set("已换成自定义提示音")
+        self.play_alert_sound()
+
+    def reset_alert_sound(self):
+        previous = self.alert_sound_path()
+        if previous is None:
+            self.status.set("已经是系统默认提示音")
+            return
+        self.store.data["alert_sound"] = ""
+        try:
+            self.store.save()
+        except OSError as error:
+            self.store.data["alert_sound"] = previous.name
+            self.status.set(f"保存失败：{error}")
+            return
+        previous.unlink(missing_ok=True)
+        self.refresh_alert_sound_tip()
+        self.status.set("已恢复系统默认提示音")
 
     def publish_auto_done_options(self):
         overlay = self.overlay
@@ -3002,7 +3625,7 @@ class MapWindow:
                 break
             self.apply_lan_sweep_action(item)
         show_spawn = self.store.data["show_spawn_range"]
-        drawings = {region: tuple(self.shown_drawings(region)) for region in REGIONS}
+        drawings = {region: tuple(strokes) for region, strokes in self.store.data.get("drawings", {}).items()}
         key = (self.lan, self.sweep.version, C.name, tuple(self.pois.items()),
                show_spawn, self.spawn_revision, drawings)
         if key == self.sweep_lan_key:
@@ -3288,6 +3911,157 @@ class MapWindow:
     def reset_minimap_calibration(self):
         self.worker.calibration_reset.set()
 
+    # —— 手动选择小地图位置 ——
+    def start_manual_minimap(self):
+        self.close_minimap_picker()
+        self.minimap_shot_waiting = True
+        self.worker.minimap_shot.set()
+        self.tracking_notice("请切回游戏画面：会自动截一张图，然后回到这里框选小地图（不会操作游戏）")
+
+    def show_minimap_picker(self, size, frame):
+        from .theme import C as palette
+        self.close_minimap_picker()
+        cloud, _, plain = size.rpartition(":")
+        width, height = map(int, plain.split("x"))
+        card = self.minimap_picker = self.floating_card()
+        self.floating_header(card, "手动选择小地图", self.close_minimap_picker)
+        hint = tk.Label(card, bg=C.CARD_ELEVATED, fg=C.MUTED, font=widgets.FONT, justify="left",
+                        text="在截图上从小地图圆圈的左上角拖到右下角，框住整个圆。"
+                             "方向键微调位置，+ / - 调大小，右边小图可以看准不准。")
+        hint.pack(anchor="w", fill="x", pady=(px(2), px(6)))
+        body = tk.Frame(card, bg=C.CARD_ELEVATED)
+        body.pack(fill="both", expand=True)
+        avail_w = max(200, self.canvas.winfo_width() - round(px(250)))
+        avail_h = max(150, self.canvas.winfo_height() - round(px(170)))
+        scale = min(avail_w / width, avail_h / height, 1.0)
+        shown_w, shown_h = max(1, round(width * scale)), max(1, round(height * scale))
+        rgb = Image.fromarray(frame[:, :, ::-1].copy())
+        view = tk.Canvas(body, width=shown_w, height=shown_h, highlightthickness=1,
+                         highlightbackground=C.BORDER, cursor="crosshair", takefocus=True, bg="#000000")
+        view.pack(side="left")
+        photo = ImageTk.PhotoImage(rgb.resize((shown_w, shown_h), Image.BILINEAR), master=self.root)
+        view.create_image(0, 0, image=photo, anchor="nw")
+        side = tk.Frame(body, bg=C.CARD_ELEVATED, padx=px(8))
+        side.pack(side="left", fill="y")
+        zoom_size = round(px(170))
+        zoom = tk.Canvas(side, width=zoom_size, height=zoom_size, highlightthickness=1,
+                         highlightbackground=C.BORDER, bg="#000000")
+        zoom.pack(anchor="n")
+        info = tk.Label(side, bg=C.CARD_ELEVATED, fg=C.MUTED, font=widgets.FONT, justify="left",
+                        wraplength=zoom_size)
+        info.pack(anchor="w", pady=(px(6), 0))
+        state = {"circle": None, "start": None, "photo": photo, "zoom_photo": None}
+
+        def redraw():
+            view.delete("mark")
+            zoom.delete("all")
+            circle = state["circle"]
+            if circle is None:
+                info.configure(text="还没有框选")
+                return
+            x, y, r = circle
+            view.create_oval((x - r) * scale, (y - r) * scale, (x + r) * scale, (y + r) * scale,
+                             outline="#38D9F5", width=2, tags="mark")
+            view.create_line(x * scale - 4, y * scale, x * scale + 4, y * scale, fill="#38D9F5", tags="mark")
+            view.create_line(x * scale, y * scale - 4, x * scale, y * scale + 4, fill="#38D9F5", tags="mark")
+            half = r * 1.25
+            box = (round(x - half), round(y - half), round(x + half), round(y + half))
+            crop = rgb.crop(box).resize((zoom_size, zoom_size), Image.BILINEAR)
+            state["zoom_photo"] = ImageTk.PhotoImage(crop, master=self.root)
+            zoom.create_image(0, 0, image=state["zoom_photo"], anchor="nw")
+            k = zoom_size / (2 * half)
+            zoom.create_oval((half - r) * k, (half - r) * k, (half + r) * k, (half + r) * k,
+                             outline="#38D9F5", width=2)
+            info.configure(text=f"中心 {x:.0f}, {y:.0f}\n半径 {r:.0f} 像素")
+            confirm.set_enabled(self.manual_circle_ok(width, height, circle))
+
+        def clamp(circle):
+            x, y, r = circle
+            r = max(8, min(r, height / 2, width / 2))
+            return min(max(x, r), width - r), min(max(y, r), height - r), r
+
+        def press(event):
+            view.focus_set()
+            state["start"] = event.x / scale, event.y / scale
+
+        def drag(event):
+            if state["start"] is None:
+                return
+            x0, y0 = state["start"]
+            x1, y1 = event.x / scale, event.y / scale
+            side_len = max(abs(x1 - x0), abs(y1 - y0))
+            if side_len * scale < 4:
+                return
+            r = side_len / 2
+            cx = x0 + (r if x1 >= x0 else -r)
+            cy = y0 + (r if y1 >= y0 else -r)
+            state["circle"] = clamp((cx, cy, r))
+            redraw()
+
+        def release(_event):
+            state["start"] = None
+
+        def nudge(dx=0, dy=0, dr=0):
+            if state["circle"] is not None:
+                x, y, r = state["circle"]
+                state["circle"] = clamp((x + dx, y + dy, r + dr))
+                redraw()
+            return "break"
+
+        view.bind("<ButtonPress-1>", press)
+        view.bind("<B1-Motion>", drag)
+        view.bind("<ButtonRelease-1>", release)
+        for key, delta in (("<Left>", (-1, 0, 0)), ("<Right>", (1, 0, 0)), ("<Up>", (0, -1, 0)),
+                           ("<Down>", (0, 1, 0)), ("<plus>", (0, 0, 1)), ("<equal>", (0, 0, 1)),
+                           ("<KP_Add>", (0, 0, 1)), ("<minus>", (0, 0, -1)), ("<KP_Subtract>", (0, 0, -1))):
+            view.bind(key, lambda _e, d=delta: nudge(*d))
+        view.bind("<Escape>", lambda _e: self.close_minimap_picker())
+
+        def apply():
+            circle = state["circle"]
+            if circle is None or not self.manual_circle_ok(width, height, circle):
+                info.configure(text="请先框住小地图圆圈")
+                return
+            self.worker.manual_minimap.put((size, tuple(round(v, 1) for v in circle)))
+            self.close_minimap_picker()
+
+        def restore_auto():
+            self.worker.manual_minimap.put((size, None))
+            self.close_minimap_picker()
+
+        footer = tk.Frame(card, bg=C.CARD_ELEVATED)
+        footer.pack(fill="x", pady=(px(8), 0))
+        confirm = Pill(footer, apply, "使用这个位置", kind="primary", compact=True, background=C.CARD_ELEVATED)
+        confirm.pack(side="left")
+        confirm.set_enabled(False)
+        Pill(footer, self.start_manual_minimap, "重新截图", compact=True,
+             background=C.CARD_ELEVATED).pack(side="left", padx=px(4))
+        Pill(footer, restore_auto, "恢复自动识别", compact=True,
+             background=C.CARD_ELEVATED).pack(side="left")
+        tk.Label(footer, text=(f"窗口 {plain}，按这个窗口大小保存" if cloud
+                               else f"分辨率 {plain}，只对这个分辨率生效"), bg=C.CARD_ELEVATED, fg=C.MUTED,
+                 font=widgets.FONT).pack(side="right")
+        card.picker_state = state
+        card.picker_view = view
+        card.place(relx=.5, rely=.5, anchor="center")
+        hint.configure(wraplength=shown_w + zoom_size)
+        card.lift()
+        redraw()
+        view.focus_set()
+
+    @staticmethod
+    def manual_circle_ok(width, height, circle):
+        x, y, r = circle
+        return 8 <= r <= height / 2 and r <= x <= width - r and r <= y <= height - r
+
+    def close_minimap_picker(self, _event=None):
+        self.minimap_shot_waiting = False
+        if self.minimap_picker is not None:
+            self.minimap_picker.destroy()
+            self.minimap_picker = None
+            self.canvas.focus_set()
+            return "break"
+
     def update_game_window_buttons(self, state, now):
         if state == "已定位":
             self.close_game_window_card()
@@ -3463,12 +4237,12 @@ class MapWindow:
         self.status.set(self.status.get())
 
     def save_diagnostic(self):
-        snapshot = self.worker.diagnostic_snapshot
-        if snapshot is None:
-            self.tracking_notice("暂无定位诊断")
-            return
         if getattr(self, "diagnostic_running", False):
             return
+        snapshot = self.worker.diagnostic_snapshot
+        if snapshot is None:
+            # Startup and asset-loading failures can occur before the first capture.
+            snapshot = (None, False, False, {"tracker_state": "尚未生成抓屏快照"})
         frame, foreground, visible, metadata = snapshot
         frame = frame.copy() if frame is not None else None
         if frame is not None:
@@ -3621,6 +4395,10 @@ class MapWindow:
                     self.retry_tracking.pack(side="right", padx=4)
                 elif event == "tracking_notice":
                     self.tracking_notice(payload)
+                elif event == "minimap_shot":
+                    if self.minimap_shot_waiting:
+                        self.minimap_shot_waiting = False
+                        self.show_minimap_picker(*payload)
                 elif event == "special_kibo":
                     self.show_special_kibo(payload)
                 elif event == "region_unavailable":
@@ -3656,14 +4434,15 @@ class MapWindow:
                     generation, fix, mounted, sampled = payload
                     if generation != self.generation:
                         continue
-                    if mounted != self.detected_mounted:
-                        self.detected_mounted = mounted
-                        self.refresh_move_info()
                     mounted = self.effective_mounted()
                     day = self.sweep.day
                     if self.sweep.record(
                             fix.region, fix.x, fix.y, mono=sampled, mounted=mounted):
                         self.sweep_changed(save=day != self.sweep.day)
+                elif event == "mount_state":
+                    generation, mounted = payload
+                    if generation == self.generation:
+                        self.update_detected_mount(mounted)
                 elif event == "sweep_catch":
                     self.record_catch(*payload)
                 elif event == "auto_done":
@@ -3920,7 +4699,6 @@ class MapWindow:
             duplicates += skipped
             if added:
                 self.drawings(region).extend(added)
-                self.store.data.setdefault("show_drawings", {})[region] = True
                 batch[region] = {stroke["id"] for stroke in added}
                 count += len(added)
         if batch:
@@ -4090,9 +4868,6 @@ class MapWindow:
         self.draw_button.update_label("✏ 画线中" if mode else "✏ 画线", bool(mode))
         self.route_draw_button.update_label("画线 / 编辑", bool(mode))
         if mode:
-            if not self.store.data.get("show_drawings", {}).get(self.region, False):
-                self.store.data.setdefault("show_drawings", {})[self.region] = True
-                self.drawings_changed()
             self.hide_tooltip()
             self.build_draw_palette()
             self.draw_palette.place(x=10, y=10)
@@ -4294,7 +5069,6 @@ class MapWindow:
             self.refresh_routes_ui()
         self.drawings_dirty = True
         self.route_geometry = None
-        self.sweep_lan_key = None
         self.overlay_revision += 1
         self.schedule_save()
         self.request_draw()
@@ -4335,7 +5109,7 @@ class MapWindow:
         bounds_cache = getattr(self, "route_bounds", None)
         if self.drawings_dirty or not bounds_cache or bounds_cache[0] != self.region:
             bounds = []
-            for stroke in self.shown_drawings(self.region):
+            for stroke in self.drawings():
                 points = stroke.get("points", ())
                 if len(points) >= 2:
                     xs, ys = zip(*points)
