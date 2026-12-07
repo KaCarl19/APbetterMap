@@ -273,7 +273,7 @@ class Round48Tests(unittest.TestCase):
         window.canvas, window.map_item = Mock(), 0
         window.drawing_items, window.drawings_dirty = {}, True
         window.region = "xysg"
-        window.drawings = Mock(return_value=[
+        window.shown_drawings = Mock(return_value=[
             {"id": "crossing", "color": "white", "points": [(-1000, 40), (1000, 40)]},
             {"id": "hidden", "color": "white", "points": [(500, 500), (510, 510)]},
         ])

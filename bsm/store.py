@@ -77,7 +77,7 @@ def defaults():
             # 每张地图分别记住缩放：{"main": {区域: 缩放}, "overlay": {区域: 缩放}}
             "zooms": {"main": {}, "overlay": {}},
             # 玩家自己在地图上画的线（跟跑路线）：{区域: [{"id", "color", "points": [[x, y], ...]}]}
-            "drawings": {}, "shown_presets": {},
+            "drawings": {}, "show_drawings": {}, "shown_presets": {},
             # 玩家保存的路线：{区域: [{"id", "name", "region", "created", "strokes"}]}；shown_saved 记录哪些叠加显示
             "saved_routes": {}, "shown_saved": {},
             # 自定义提示音：空 = 系统默认提示音；否则是 data/sounds 里的 WAV 文件名
@@ -746,6 +746,10 @@ def sanitize(raw):
     sound = raw.get("alert_sound")
     if isinstance(sound, str) and ALERT_SOUND_NAME.fullmatch(sound):
         data["alert_sound"] = sound
+    visibility = raw.get("show_drawings")
+    if isinstance(visibility, dict):
+        data["show_drawings"] = {region: visible for region, visible in visibility.items()
+                                 if region in REGIONS and isinstance(visible, bool)}
     shown = raw.get("shown_presets")
     if isinstance(shown, dict):
         data["shown_presets"] = {

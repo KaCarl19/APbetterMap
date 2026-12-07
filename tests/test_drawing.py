@@ -67,6 +67,38 @@ class NoHotkey:
 
 
 class DrawingWindowTests(unittest.TestCase):
+    def test_saved_routes_visibility_matches_main_and_overlay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = UserStore(Path(directory) / "user.json")
+            store.data["drawings"]["xysg"] = [
+                {"id": "saved", "color": DRAW_COLORS[0], "points": [[100, 100], [200, 100]]}]
+            store.save()
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                with mock.patch.object(ui, "UserStore", lambda: UserStore(store.path)):
+                    win = ui.MapWindow(root, {"region": "auto", "zoom": 1.0, "geometry": "900x600+0+0", "hz": 5},
+                                       Worker(), lambda *a, **k: None, NoHotkey())
+                self.assertEqual(win.overlay.lines("xysg"), ())
+                win.toggle_drawings()
+                self.assertEqual(len(win.overlay.lines("xysg")), 1)
+                win.toggle_drawings()
+                self.assertEqual(win.overlay.lines("xysg"), ())
+                win.set_draw_mode("pen")
+                self.assertEqual(len(win.overlay.lines("xysg")), 1)
+                win.store.data["drawings"]["fls"] = [
+                    {"id": "other", "color": DRAW_COLORS[0], "points": [[100, 100], [200, 100]]}]
+                self.assertEqual(win.overlay.lines("fls"), ())
+                win.set_region("fls")
+                self.assertEqual(len(win.overlay.lines("fls")), 1)
+                win.toggle_drawings()
+                self.assertIsNone(win.draw_mode)
+                self.assertEqual(win.overlay.lines("fls"), ())
+                self.assertEqual(len(win.drawings()), 1)
+                win.worker.stop.set()
+            finally:
+                root.destroy()
+
     def test_draw_erase_undo_and_gestures_disabled(self):
         with tempfile.TemporaryDirectory() as directory:
             root = tk.Tk()
