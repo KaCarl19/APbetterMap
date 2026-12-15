@@ -153,7 +153,7 @@ class OverlayWindow:
         self.keys_text = canvas.create_text(0, 0, anchor="sw", font=self.keys_font)
 
         self.toast_bg = canvas.create_rectangle(0, 0, 0, 0, width=0, state="hidden")
-        self.toast_text = canvas.create_text(0, 0, justify="center", state="hidden",
+        self.toast_text = canvas.create_text(0, 0, anchor="s", justify="center", state="hidden",
                                              font=("Microsoft YaHei UI", 9))
 
         # Tk_MapWindow creates the native wrapper and leaves it hidden in WithdrawnState.
@@ -356,11 +356,11 @@ class OverlayWindow:
     def draw_toast(self, now, width, height):
         canvas = self.canvas
         if self.toast and now < self.toast[1]:
-            canvas.coords(self.toast_text, width / 2, height / 2)
-            canvas.itemconfigure(self.toast_text, text=self.toast[0], width=width - 24,
-                                 fill=C.TEXT, state="normal")
+            canvas.coords(self.toast_text, width / 2, height - 6)
+            canvas.itemconfigure(self.toast_text, anchor="s", text=self.toast[0],
+                                 width=max(1, width - 20), fill=C.TEXT, state="normal")
             left, top, right, bottom = canvas.bbox(self.toast_text)
-            canvas.coords(self.toast_bg, left - 6, top - 4, right + 6, bottom + 4)
+            canvas.coords(self.toast_bg, left - 6, top - 2, right + 6, bottom + 2)
             canvas.itemconfigure(self.toast_bg, fill=C.PANEL, state="normal")
             canvas.tag_raise(self.toast_bg)
             canvas.tag_raise(self.toast_text)
@@ -462,8 +462,10 @@ class OverlayWindow:
                 points, done = pins(region, center, zoom, width, height)
                 style = self.pin_style()
                 for p in points:
+                    if p.id in done:
+                        continue
                     x, y = screen_point(p.x, p.y, center, zoom, width, height)
-                    icon = pin(p.category, p.id in done, style)
+                    icon = pin(p.category, False, style)
                     self.base.alpha_composite(icon, (round(x-icon.width/2), round(y-icon.height/2)))
             self.crop_key = crop_key
         image = self.base.copy()
