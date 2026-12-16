@@ -8,10 +8,13 @@ from time import perf_counter
 import tkinter as tk
 from tkinter import font
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
 from . import capture
+from .explore import compose_coverage_box, coverage_dirty_box, coverage_mask
 from .hotkey import hotkey_hint
+from .locator import MAX_SPEED
 from .mapdata import REGIONS
 from .render import (LEGACY_PIN_STYLE, PresetOverlayViewport, SpawnViewport, pin,
                      player_marker, screen_point, viewport_image)
@@ -20,6 +23,10 @@ from .theme import C
 TRANSPARENT, TOPMOST, TOOLWINDOW, LAYERED, NOACTIVATE = 0x20, 0x8, 0x80, 0x80000, 0x08000000
 NO_ACTIVATE_POS = 0x0010 | 0x0200  # SWP_NOACTIVATE | SWP_NOOWNERZORDER
 WARNING = "悬浮窗挡住了游戏小地图，请挪开或开启「对截屏隐身」"
+OVERLAY_MARGIN = 96
+OVERLAY_FRAME_INTERVAL = .030
+OVERLAY_MOTION_DURATION = .16
+OVERLAY_IDLE_INTERVAL = 0.20
 
 
 def draw_lines(image, strokes, center, zoom, width, height):
@@ -30,7 +37,7 @@ def draw_lines(image, strokes, center, zoom, width, height):
         pts = [screen_point(x, y, center, zoom, width, height) for x, y in stroke["points"]]
         if len(pts) < 2:
             continue
-        draw.line(pts, fill="#10151F", width=6, joint="curve")
+        draw.line(pts, fill="#10151F", width=6)
         draw.line(pts, fill=stroke["color"], width=3, joint="curve")
         (x1, y1), (x2, y2) = pts[-2], pts[-1]
         angle = math.atan2(y2 - y1, x2 - x1)
@@ -126,8 +133,15 @@ class OverlayWindow:
         self.drag_cursor = None
         self.opacity = self.affinity = None
         self.wheel_delta = 0
-        self.last_fix = None
-        self.draw_key = self.crop_key = self.chrome_key = None
+        self.last_fix = self.fix_received = self.motion = None
+        self.player_item = None
+        self.player_photos = {}
+        self.drag_started = None
+        self.base = self.base_qpos = None
+        self._terrain_rgb = self._fg_rgba = self._base_rgb = self._cov_mask = None
+        self._base_anchor = self._cov_key = None
+        self.photo = self.stale_photo = None
+        self.draw_key = self.crop_key = self.chrome_key = self.toast_key = None
         self.next_draw = 0
         self.toast = None
         self.hotkey_hint_until = 0
@@ -155,6 +169,7 @@ class OverlayWindow:
         self.toast_bg = canvas.create_rectangle(0, 0, 0, 0, width=0, state="hidden")
         self.toast_text = canvas.create_text(0, 0, justify="center", state="hidden",
                                              font=("Microsoft YaHei UI", 9))
+        self.toast_key = None
 
         # Tk_MapWindow creates the native wrapper and leaves it hidden in WithdrawnState.
         version = tk.TkVersion
@@ -204,6 +219,8 @@ class OverlayWindow:
                         self.drag = (point.x-x, point.y-y, width, height, resize)
                         self.drag_cursor = (point.x, point.y)
                         self.last_input = perf_counter()
+                        if self.drag_started:
+                            self.drag_started()
                 return 0
             if message == 0x20A:  # WM_MOUSEWHEEL
                 if self.editing and self.shown:
@@ -249,6 +266,44 @@ class OverlayWindow:
             self.shown_game = None
         self.drag = None
         self.wheel_delta = 0
+        self.fix_received = self.motion = None
+
+    def update_motion(self, now, hwnd, fix, heading):
+        if fix is None:
+            self.fix_received = self.motion = None
+            return
+        target = fix.region, (fix.x, fix.y), None if heading is None else round(heading/5) % 72
+        received = self.fix_received
+        previous = self.last_fix
+        if received and received[0] == hwnd and previous == target:
+            return
+        origin = self.display_fix(now)
+        self.last_fix = target
+        self.fix_received = hwnd, now
+        self.motion = None
+        if received and received[0] == hwnd and previous[0] == target[0]:
+            gap = now - received[1]
+            zoom = self.settings["zoom"]
+            moved = any(round(a*zoom) != round(b*zoom) for a, b in zip(origin[1], target[1]))
+            turned = None not in (origin[2], target[2]) and origin[2] != target[2]
+            if ((moved or turned) and 0 < gap <= .35
+                    and math.dist(previous[1], target[1]) <= 10 + MAX_SPEED * gap):
+                self.motion = now, min(gap, OVERLAY_MOTION_DURATION), origin[1], origin[2]
+
+    def display_fix(self, now):
+        if self.motion is None:
+            return self.last_fix
+        start, duration, origin, angle = self.motion
+        if now >= start + duration:
+            self.motion = None
+            return self.last_fix
+        fraction = max(0, (now - start) / duration)
+        region, target, heading = self.last_fix
+        center = tuple(a + (b - a) * fraction for a, b in zip(origin, target))
+        if heading is not None and angle is not None:
+            turn = (heading - angle + 36) % 72 - 36
+            heading = round(angle + turn * fraction) % 72
+        return region, center, heading
 
     def edit_input(self, now):
         steps = int(self.wheel_delta / 120)
@@ -283,11 +338,18 @@ class OverlayWindow:
             self.settings["x"], self.settings["y"] = screen_to_relative(rect[:2], self.client)
             self.settings["w"], self.settings["h"] = (max(160, size) for size in rect[2:])
             self.changed()
+            return rect
+        return None
+
+    def move_drag(self, now):
+        """Move only the native window between regular geometry/visibility polls."""
+        rect = self.edit_input(now)
+        if rect and self.position(self.hwnd, -1, *rect, NO_ACTIVATE_POS):
+            self.rect = rect
 
     def update(self, now, snapshot, fix, heading, maps, pins, revision):
         hwnd, previous_client, roi = snapshot
-        if fix:
-            self.last_fix = (fix.region, (fix.x, fix.y), None if heading is None else round(heading/5) % 72)
+        self.update_motion(now, hwnd, fix, heading)
         if self.editing and now-self.last_input >= 60:
             self.set_editing(False, now)
         self.client = capture.window_client(hwnd) if hwnd and self.settings["enabled"] else None
@@ -356,18 +418,23 @@ class OverlayWindow:
     def draw_toast(self, now, width, height):
         canvas = self.canvas
         if self.toast and now < self.toast[1]:
-            canvas.coords(self.toast_text, width / 2, height / 2)
-            canvas.itemconfigure(self.toast_text, text=self.toast[0], width=width - 24,
-                                 fill=C.TEXT, state="normal")
-            left, top, right, bottom = canvas.bbox(self.toast_text)
-            canvas.coords(self.toast_bg, left - 6, top - 4, right + 6, bottom + 4)
-            canvas.itemconfigure(self.toast_bg, fill=C.PANEL, state="normal")
-            canvas.tag_raise(self.toast_bg)
-            canvas.tag_raise(self.toast_text)
+            state_key = (self.toast[0], width, height, C.TEXT, C.PANEL)
+            if state_key != self.toast_key:
+                canvas.coords(self.toast_text, width / 2, height / 2)
+                canvas.itemconfigure(self.toast_text, text=self.toast[0], width=width - 24,
+                                     fill=C.TEXT, state="normal")
+                left, top, right, bottom = canvas.bbox(self.toast_text)
+                canvas.coords(self.toast_bg, left - 6, top - 4, right + 6, bottom + 4)
+                canvas.itemconfigure(self.toast_bg, fill=C.PANEL, state="normal")
+                canvas.tag_raise(self.toast_bg)
+                canvas.tag_raise(self.toast_text)
+                self.toast_key = state_key
         else:
             self.toast = None
-            canvas.itemconfigure(self.toast_bg, state="hidden")
-            canvas.itemconfigure(self.toast_text, state="hidden")
+            if self.toast_key is not None:
+                canvas.itemconfigure(self.toast_bg, state="hidden")
+                canvas.itemconfigure(self.toast_text, state="hidden")
+                self.toast_key = None
 
     def prepare_to_show(self):
         if not self.hwnd:
@@ -432,47 +499,151 @@ class OverlayWindow:
             else:
                 canvas.itemconfigure(background, state="hidden")
 
+    def _build_static_layers(self, region, anchor, zoom, bw, bh, data, pins, spawn, borders, outer):
+        terrain = Image.new("RGB", (bw, bh), C.CANVAS)
+        if data is not None and anchor is not None:
+            crop = viewport_image(data, anchor, zoom, bw, bh, None, C.name, region=region,
+                                  region_layers=(borders, False, outer), spawn=spawn, spawn_cache=self.spawn_cache)
+            if crop:
+                image, x, y = crop
+                terrain.paste(image, (x, y))
+        terrain_rgb = np.array(terrain, dtype=np.uint8)
+        fg_rgba = None
+        if data is not None and anchor is not None:
+            presets = self.presets(region)
+            lines = self.lines(region)
+            catches = self.catches(region)
+            points, done = pins(region, anchor, zoom, bw, bh)
+            if presets or lines or catches or points:
+                fg = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+                if presets:
+                    self.preset_viewport.composite(fg, presets, anchor, zoom)
+                if lines:
+                    draw_lines(fg, lines, anchor, zoom, bw, bh)
+                if catches:
+                    painter = ImageDraw.Draw(fg)
+                    for entry in catches:
+                        x, y = screen_point(entry["x"], entry["y"], anchor, zoom, bw, bh)
+                        painter.polygon(((x, y-6), (x+6, y), (x, y+6), (x-6, y)),
+                                        fill=C.ACCENT, outline=C.CANVAS)
+                if points:
+                    style = self.pin_style()
+                    for p in points:
+                        x, y = screen_point(p.x, p.y, anchor, zoom, bw, bh)
+                        icon = pin(p.category, p.id in done, style)
+                        fg.alpha_composite(icon, (round(x-icon.width/2), round(y-icon.height/2)))
+                fg_rgba = np.array(fg, dtype=np.uint8)
+        return terrain_rgb, fg_rgba
+
     def draw(self, now, width, height, stale, maps, pins, revision):
-        region, center, heading = self.last_fix or (None, None, None)
+        region, center, heading = self.display_fix(now) or (None, None, None)
         data = maps.get(region)
         zoom = self.settings["zoom"]
+        q_pos = (round(center[0] * zoom), round(center[1] * zoom)) if center is not None else None
         coverage_version, cells = self.coverage(region)
         spawn_version, spawn = self.spawn(region)
         borders, _, outer = self.region_layers()
-        crop_key = (region, center, zoom, width, height, id(data), revision, C.name,
-                    coverage_version, spawn_version, borders, outer)
-        key = crop_key, heading, stale
-        if key == self.draw_key or now < self.next_draw:
+        static_key = (region, zoom, width, height, id(data), revision, C.name,
+                      spawn_version, borders, outer)
+        coverage_key = (coverage_version, cells is not None)
+        layer_key = (static_key, coverage_key)
+        key = (layer_key, q_pos, heading, stale)
+        if key == self.draw_key:
             return
-        if crop_key != self.crop_key:
-            self.base = Image.new("RGBA", (width, height), C.CANVAS)
-            if data is not None:
-                crop = viewport_image(data, center, zoom, width, height, cells, C.name, region=region,
-                                      region_layers=(borders, False, outer), spawn=spawn, spawn_cache=self.spawn_cache)
-                if crop:
-                    image, x, y = crop
-                    self.base.paste(image, (x, y))
-                self.preset_viewport.composite(self.base, self.presets(region), center, zoom)
-                draw_lines(self.base, self.lines(region), center, zoom, width, height)
-                painter = ImageDraw.Draw(self.base)
-                for entry in self.catches(region):
-                    x, y = screen_point(entry["x"], entry["y"], center, zoom, width, height)
-                    painter.polygon(((x, y-6), (x+6, y), (x, y+6), (x-6, y)),
-                                    fill=C.ACCENT, outline=C.CANVAS)
-                points, done = pins(region, center, zoom, width, height)
-                style = self.pin_style()
-                for p in points:
-                    x, y = screen_point(p.x, p.y, center, zoom, width, height)
-                    icon = pin(p.category, p.id in done, style)
-                    self.base.alpha_composite(icon, (round(x-icon.width/2), round(y-icon.height/2)))
-            self.crop_key = crop_key
-        image = self.base.copy()
-        if center is not None:
-            marker = player_marker(heading)
-            image.alpha_composite(marker, ((width-marker.width)//2, (height-marker.height)//2))
-        if stale and center is not None:
-            image = Image.blend(image, Image.new("RGBA", image.size, C.CANVAS), .5)
-        self.photo = ImageTk.PhotoImage(image, master=self.window)
-        self.canvas.itemconfigure(self.map_item, image=self.photo)
+        # Don't delay the last animation frame, stale transition, or a new static layer.
+        # Coverage-only updates during active motion align with the next 30ms frame so they never
+        # break the animation cadence.
+        if (now < self.next_draw and self.draw_key and self.draw_key[0][0] == static_key
+                and stale == self.draw_key[-1] and (self.motion or data is None)):
+            return
+        margin = OVERLAY_MARGIN if (data is not None and center is not None) else 0
+        reuse_base = (
+            self.base is not None
+            and static_key == self.crop_key
+            and (
+                q_pos == self.base_qpos
+                or (
+                    margin > 0
+                    and q_pos is not None
+                    and self.base_qpos is not None
+                    and max(abs(q_pos[0] - self.base_qpos[0]), abs(q_pos[1] - self.base_qpos[1])) <= margin
+                )
+            )
+        )
+        bw, bh = width + 2 * margin, height + 2 * margin
+        if not reuse_base:
+            anchor = (q_pos[0] / zoom, q_pos[1] / zoom) if q_pos is not None else center
+            self._terrain_rgb, self._fg_rgba = self._build_static_layers(
+                region, anchor, zoom, bw, bh, data, pins, spawn, borders, outer)
+            self._base_rgb = np.empty_like(self._terrain_rgb)
+            inside = (coverage_mask(cells, anchor, zoom, bw, bh)
+                      if (data is not None and anchor is not None and cells is not None) else None)
+            compose_coverage_box(self._base_rgb, self._terrain_rgb, self._fg_rgba,
+                                 inside, C.EXPLORED, (0, 0, bw, bh))
+            self.base = Image.fromarray(self._base_rgb, "RGB")
+            self._cov_mask = inside
+            self._base_anchor = anchor
+            self._cov_key = coverage_key
+            self.crop_key = static_key
+            self.base_qpos = q_pos
+            if margin:
+                self.photo = ImageTk.PhotoImage(self.base, master=self.window)
+        elif coverage_key != self._cov_key:
+            anchor = self._base_anchor
+            inside = (coverage_mask(cells, anchor, zoom, bw, bh)
+                      if (data is not None and anchor is not None and cells is not None) else None)
+            dirty = coverage_dirty_box(self._cov_mask, inside, bw, bh)
+            if dirty is not None:
+                ux0, uy0, ux1, uy1 = dirty
+                compose_coverage_box(self._base_rgb, self._terrain_rgb, self._fg_rgba,
+                                     inside, C.EXPLORED, dirty)
+                patch = Image.fromarray(self._base_rgb[uy0:uy1, ux0:ux1], "RGB")
+                self.base.paste(patch, (ux0, uy0))
+                if margin and self.photo is not None:
+                    if (ux1 - ux0) * (uy1 - uy0) * 3 <= bw * bh * 2 and hasattr(self.window, "tk"):
+                        patch_photo = ImageTk.PhotoImage(patch, master=self.window)
+                        self.window.tk.call(str(self.photo), "copy", str(patch_photo), "-to", ux0, uy0)
+                    else:
+                        self.photo.paste(self.base)
+            self._cov_mask = inside
+            self._cov_key = coverage_key
+        if margin and not stale:
+            # The canvas clips the oversized image. Moving it does not copy
+            # pixels across the Python/Tk boundary or redraw pins.
+            if not reuse_base or not self.draw_key or self.draw_key[-1]:
+                self.canvas.itemconfigure(self.map_item, image=self.photo)
+            self.canvas.coords(self.map_item, self.base_qpos[0] - q_pos[0] - margin,
+                               self.base_qpos[1] - q_pos[1] - margin)
+            if self.player_item is None:
+                self.player_item = self.canvas.create_image(0, 0)
+                self.canvas.tag_raise(self.player_item, self.map_item)
+            if heading not in self.player_photos:
+                self.player_photos[heading] = ImageTk.PhotoImage(player_marker(heading), master=self.window)
+            if not self.draw_key or self.draw_key[0][0] != static_key or self.draw_key[-1]:
+                self.canvas.coords(self.player_item, width // 2, height // 2)
+            if not self.draw_key or self.draw_key[2:] != key[2:] or self.draw_key[0][0] != static_key:
+                self.canvas.itemconfigure(self.player_item, image=self.player_photos[heading], state="normal")
+            self.stale_photo = None
+        else:
+            if self.player_item is not None:
+                self.canvas.itemconfigure(self.player_item, state="hidden")
+            if margin:
+                x = margin + q_pos[0] - self.base_qpos[0]
+                y = margin + q_pos[1] - self.base_qpos[1]
+                image = self.base.crop((x, y, x + width, y + height))
+            else:
+                image = self.base.copy()
+            if center is not None:
+                image = image.convert("RGBA")
+                marker = player_marker(heading)
+                image.alpha_composite(marker, ((width-marker.width)//2, (height-marker.height)//2))
+                if stale:
+                    image = Image.blend(image, Image.new("RGBA", image.size, C.CANVAS), .5)
+            self.stale_photo = ImageTk.PhotoImage(image, master=self.window)
+            if not margin:
+                self.photo = self.stale_photo
+            self.canvas.coords(self.map_item, 0, 0)
+            self.canvas.itemconfigure(self.map_item, image=self.stale_photo)
         self.draw_key = key
-        self.next_draw = now+.2
+        interval = OVERLAY_FRAME_INTERVAL if margin else OVERLAY_IDLE_INTERVAL
+        self.next_draw = now + interval

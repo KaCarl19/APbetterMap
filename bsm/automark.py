@@ -5,7 +5,10 @@ import unicodedata
 import cv2
 import numpy as np
 
+from .poi import CELL, enabled
+
 AUTO_RADIUS = 20
+AUTO_GATE_METERS = 30.0
 EPISODE_GAP = 1.5
 FIX_MAX_AGE = 3
 HINT_AFTER = 3
@@ -27,6 +30,7 @@ CATEGORIES_BY_HINT = {
     "astraxiom": ASTRAXIOM, "puzzle_loot": PUZZLE | {"乌咪"},
     None: CHEST,
 }
+ALL_AUTO_CATEGORIES = frozenset().union(*CATEGORIES_BY_HINT.values())
 
 
 def exp_popup_region(client_w, client_h):
@@ -200,3 +204,67 @@ class AutoMarkMonitor:
             self.started = None
             return event
         return None
+
+
+class AutoTargetGrid:
+    """不可变区域未完成目标空间网格，用于低开销的 30 米自动标记采样门控。"""
+
+    __slots__ = ("points", "grid")
+
+    def __init__(self, points):
+        self.points = tuple(points)
+        grid = {}
+        for point in self.points:
+            grid.setdefault((int(point.x // CELL), int(point.y // CELL)), []).append(point)
+        self.grid = {cell: tuple(items) for cell, items in grid.items()}
+
+    def has_within(self, x, y, radius):
+        r2 = radius * radius
+        x0, x1 = int((x - radius) // CELL), int((x + radius) // CELL)
+        y0, y1 = int((y - radius) // CELL), int((y + radius) // CELL)
+        for gx in range(x0, x1 + 1):
+            for gy in range(y0, y1 + 1):
+                for point in self.grid.get((gx, gy), ()):
+                    dx = point.x - x
+                    dy = point.y - y
+                    if dx * dx + dy * dy <= r2:
+                        return True
+        return False
+
+
+def build_auto_target_snapshot(pois_by_region, filters, done_by_region,
+                               auto_undone_by_region=None, hidden_by_region=None,
+                               *, auto_enabled=True, categories=ALL_AUTO_CATEGORIES):
+    """构建各区域可供自动标记的未完成点位不可变快照。"""
+    if not auto_enabled or not pois_by_region:
+        return {}
+    filters_copy = dict(filters or {})
+    snapshot = {}
+    for region, index in pois_by_region.items():
+        if index is None:
+            continue
+        done = set((done_by_region or {}).get(region, ()))
+        undone = set((auto_undone_by_region or {}).get(region, ()))
+        hidden = set((hidden_by_region or {}).get(region, ()))
+        excluded = done | undone | hidden
+        candidates = [
+            p for p in index.points
+            if p.category in categories and p.id not in excluded and enabled(p.category, filters_copy)
+        ]
+        if candidates:
+            snapshot[region] = AutoTargetGrid(candidates)
+    return snapshot
+
+
+def has_target_within_meters(targets_by_region, fix, meters_per_pixel, radius_meters):
+    """判断当前位置半径 radius_meters 米内是否存在未完成可自动标记目标点。"""
+    if fix is None or not targets_by_region:
+        return False
+    region_targets = targets_by_region.get(fix.region)
+    if region_targets is None:
+        return False
+    meters = meters_per_pixel.get(fix.region)
+    if not meters or meters <= 0:
+        return True
+    radius_px = float(radius_meters) / float(meters)
+    return region_targets.has_within(fix.x, fix.y, radius_px)

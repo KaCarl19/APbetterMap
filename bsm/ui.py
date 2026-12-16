@@ -13,24 +13,27 @@ import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 import webbrowser
 
-from PIL import Image, ImageTk
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageTk
 
-from .automark import AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
+from .automark import (ALL_AUTO_CATEGORIES, AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE,
+                       build_auto_target_snapshot)
 from .capture import (ENGINE_CLASSES, GameWindowPreference, ancestor, browser_window, foreground, web_browser,
                       game_window_choices, is_window, mouse_down, preferred_game_window, set_foreground,
-                      show_window, suppress_startup_activation)
+                      show_window, suppress_startup_activation, window_rect)
 from .config import save
 from .hotkey import GlobalHotkey, event_hotkey, hotkey_hint
 from .locator import FOG_STATE
 from .mapdata import clear_tiles, REGIONS, SIZE
 from . import migrate
-from .overlay import OverlayWindow, WARNING, short_tracker_status
+from .overlay import OVERLAY_FRAME_INTERVAL, OverlayWindow, WARNING, draw_lines, short_tracker_status
 from .poi import POIIndex, Point, enabled
 from .regions import region_revision, regions_if_ready, set_ready_listener
 from .render import (GAME_PIN_STYLE, LEGACY_PIN_STYLE, METERS_PER_PIXEL, SpawnViewport,
-                     clear_region_render_cache,
-                     clipped_route, pin, player_marker, preset_route_layer, scale_pill, screen_point, viewport_image)
-from .explore import SCAN_METERS_STEP
+                     clear_region_render_cache, clipped_route, fast_terrain_rgb, pin, player_marker,
+                     preset_route_layer, scale_pill, screen_point, viewport_image)
+from .explore import SCAN_METERS_STEP, _rgb_tuple
 from .sweep import (SPAWN_RANGE_METERS, SweepTracker, catch_image_path, delete_catch_image,
                     save_catch_image, spawn_layer)
 from .store import (DRAW_COLORS, MAIN_OPACITY_MAX, MAIN_OPACITY_MIN, MAIN_OPACITY_STEP,
@@ -50,7 +53,8 @@ from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, l
 
 CHOICES = {"auto": "自动", **REGIONS}
 UNCOVERED_MAX_ZOOM = .2
-PRESET_VIEW_MARGIN = 72
+MAP_TILE_SIZE = 384
+ZOOM_SETTLE_MS = 140
 SHARE_POLL_MS = 40
 MOVE_MODES = (("auto", "自动"), ("foot", "步行"), ("mount", "骑乘"))
 TABS = (("layers", "图层"), ("search", "搜索"), ("nearby", "附近"), ("markers", "标记"), ("sweep", "刷奇波"), ("routes", "路线"))
@@ -112,13 +116,227 @@ def nearest_auto_candidate(index, fix, region, filters, done, hint):
     return nearest_done_candidate(index, fix, region, visible, done, radius=AUTO_RADIUS)
 
 
+def _valid_rect(rect):
+    return (
+        isinstance(rect, tuple)
+        and len(rect) == 4
+        and all(isinstance(v, (int, float)) for v in rect)
+        and rect[2] > 1
+        and rect[3] > 1
+    )
+
+
+def _rect_union(first, second):
+    if first is None:
+        return second
+    if second is None:
+        return first
+    x1 = min(first[0], second[0])
+    y1 = min(first[1], second[1])
+    x2 = max(first[0] + first[2], second[0] + second[2])
+    y2 = max(first[1] + first[3], second[1] + second[3])
+    return x1, y1, x2 - x1, y2 - y1
+
+
+def _main_window_occluded(window):
+    """非置顶主窗口处于正常映射态，且被当前前台游戏窗口/客户区完全覆盖。"""
+    if not isinstance(window, MapWindow):
+        return False
+    root = getattr(window, "root", None)
+    store = getattr(window, "store", None)
+    data = getattr(store, "data", None)
+    if root is None or not isinstance(data, dict) or data.get("main_topmost", False):
+        return False
+    try:
+        if root.state() not in ("normal", "zoomed"):
+            return False
+    except tk.TclError:
+        return False
+    snapshot = getattr(window, "overlay_snapshot", None)
+    if not (isinstance(snapshot, tuple) and len(snapshot) >= 2):
+        return False
+    game_hwnd, game_client = snapshot[0], snapshot[1]
+    if not (isinstance(game_hwnd, int) and game_hwnd > 0):
+        return False
+    if foreground() != game_hwnd:
+        return False
+    try:
+        top_hwnd = ancestor(root.winfo_id(), 2)
+        if isinstance(top_hwnd, int) and top_hwnd == game_hwnd:
+            return False
+        mx, my, mw, mh = root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height()
+    except (tk.TclError, OSError):
+        return False
+    if mw <= 1 or mh <= 1:
+        return False
+    client_val = game_client if _valid_rect(game_client) else None
+    win_val = window_rect(game_hwnd)
+    if not _valid_rect(win_val):
+        win_val = None
+    cover = _rect_union(client_val, win_val)
+    if cover is None:
+        return False
+    gx, gy, gw, gh = cover
+    return gx <= mx and gy <= my and gx + gw >= mx + mw and gy + gh >= my + mh
+
+
+def _should_defer_draw(window):
+    root = getattr(window, "root", None)
+    if root is None:
+        return False
+    try:
+        if root.state() == "iconic":
+            return True
+    except tk.TclError:
+        return False
+    return _main_window_occluded(window)
+
+
+class MapTiles:
+    """Opaque world-aligned tiles keep Tk redraw cost independent of pin count."""
+
+    def __init__(self, canvas, first):
+        self.canvas = canvas
+        self.items = [first]
+        self.tiles = {}
+        self.icons = {}
+        self._preview_photo = None
+        self._preview_size = None
+
+    def clear(self):
+        self.tiles.clear()
+        self.icons.clear()
+
+    def snapshot_rgb(self, width, height, bg_rgb):
+        if not self.tiles or width <= 0 or height <= 0:
+            return None
+        snap = np.empty((height, width, 3), dtype=np.uint8)
+        snap[:] = bg_rgb
+        size = MAP_TILE_SIZE
+        copied = False
+        for (tx, ty), tile in self.tiles.items():
+            if len(tile) < 3 or tile[2] is None:
+                continue
+            ox, oy = tx * size - self.left, ty * size - self.top
+            dx0, dy0 = max(0, ox), max(0, oy)
+            dx1, dy1 = min(width, ox + size), min(height, oy + size)
+            if dx1 <= dx0 or dy1 <= dy0:
+                continue
+            sx0, sy0 = dx0 - ox, dy0 - oy
+            arr = np.asarray(tile[2])
+            snap[dy0:dy1, dx0:dx1] = arr[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)]
+            copied = True
+        if not copied:
+            return None
+        center = (self.left + width / 2) / self.zoom, (self.top + height / 2) / self.zoom
+        return snap, center, self.zoom, width, height
+
+    def show_preview(self, rgb_array):
+        height, width = rgb_array.shape[:2]
+        img = Image.fromarray(rgb_array, "RGB")
+        if self._preview_photo is None or self._preview_size != (width, height):
+            self._preview_photo = ImageTk.PhotoImage(img, master=self.canvas)
+            self._preview_size = (width, height)
+        else:
+            self._preview_photo.paste(img)
+        c = self.canvas
+        if c.itemcget(self.items[0], "image") != str(self._preview_photo):
+            c.itemconfigure(self.items[0], image=self._preview_photo)
+        c.coords(self.items[0], 0, 0)
+        for item in self.items[1:]:
+            c.itemconfigure(item, image="")
+
+    def invalidate_bounds(self, box, zoom):
+        if not self.tiles or box is None:
+            return
+        x0, y0, x1, y1 = box
+        size = MAP_TILE_SIZE
+        left = math.floor(x0 * zoom) - 12
+        top = math.floor(y0 * zoom) - 12
+        right = math.ceil(x1 * zoom) + 12
+        bottom = math.ceil(y1 * zoom) + 12
+        for pos in list(self.tiles):
+            tx, ty = pos
+            if (tx + 1) * size > left and tx * size < right and (ty + 1) * size > top and ty * size < bottom:
+                del self.tiles[pos]
+
+    def pan(self, center, zoom, width, height, paint):
+        size = MAP_TILE_SIZE
+        old = (self.left, self.top) if self.tiles else None
+        self.zoom = zoom
+        self.left = round(center[0] * zoom - width / 2)
+        self.top = round(center[1] * zoom - height / 2)
+        columns = range(self.left // size, (self.left + width - 1) // size + 1)
+        rows = range(self.top // size, (self.top + height - 1) // size + 1)
+        visible = [(x, y) for y in rows for x in columns]
+        # Keep one tile of slack for reversals, including at map edges.
+        for x, y in list(self.tiles):
+            if not (columns.start-1 <= x <= columns.stop and rows.start-1 <= y <= rows.stop):
+                del self.tiles[x, y]
+        c = self.canvas
+
+        def load(pos):
+            image, hits = paint(pos[0] * size, pos[1] * size)
+            self.tiles[pos] = ImageTk.PhotoImage(image, master=c), hits, image
+
+        missing = False
+        for i, pos in enumerate(visible):
+            left, top = pos[0] * size, pos[1] * size
+            if pos not in self.tiles:
+                load(pos)
+                missing = True
+            if i == len(self.items):
+                item = c.create_image(0, 0, anchor="nw")
+                c.tag_lower(item, self.items[0])
+                self.items.append(item)
+            item = self.items[i]
+            photo = self.tiles[pos][0]
+            if c.itemcget(item, "image") != str(photo):
+                c.itemconfigure(item, image=photo)
+            c.coords(item, left - self.left, top - self.top)
+        for item in self.items[len(visible):]:
+            c.itemconfigure(item, image="")
+
+        # At most one speculative tile per cheap frame. No timer when idle.
+        if old and not missing:
+            dx, dy = self.left - old[0], self.top - old[1]
+            ahead = []
+            if dx:
+                x = columns.stop if dx > 0 else columns.start - 1
+                gap = x * size - self.left - width if dx > 0 else self.left - columns.start * size
+                ahead.extend((gap / abs(dx), (x, y)) for y in rows)
+            if dy:
+                y = rows.stop if dy > 0 else rows.start - 1
+                gap = y * size - self.top - height if dy > 0 else self.top - rows.start * size
+                ahead.extend((gap / abs(dy), (x, y)) for x in columns)
+            for frames, pos in sorted(ahead):
+                if frames <= max(len(rows), len(columns)) + 3 and pos not in self.tiles:
+                    load(pos)
+                    break
+
+    def hit(self, x, y):
+        col, u = divmod(self.left + x, MAP_TILE_SIZE)
+        row, v = divmod(self.top + y, MAP_TILE_SIZE)
+        tile = self.tiles.get((col, row))
+        if tile:
+            for x1, y1, x2, y2, point in reversed(tile[1]):
+                if x1 <= u < x2 and y1 <= v < y2:
+                    return point
+        return None
+
+    def contains(self, point):
+        pos = round(point.x * self.zoom) // MAP_TILE_SIZE, round(point.y * self.zoom) // MAP_TILE_SIZE
+        tile = self.tiles.get(pos)
+        return tile and any(hit[-1] == point for hit in tile[1])
+
+
 class MapWindow:
     def __init__(self, root, settings, worker, lan_factory, hotkey, done_hotkey=None):
         self.root, self.settings, self.worker = root, settings, worker
         set_ready_listener(lambda: worker.events.put(("regions_ready", None)))
         self.store = UserStore()
         self.route_presets = load_route_presets()
-        self.preset_ui_key = self.preset_map_cache = None
+        self.preset_ui_key = None
         self.route_share_card = self.route_share_job = None
         saved_window = self.store.data.get("game_window")
         self.worker.game_window = GameWindowPreference(saved_window) if saved_window else None
@@ -156,6 +374,8 @@ class MapWindow:
         self.overlay.region_layers = self.region_layers
         self.overlay.pin_style = self.pin_style
         self.overlay_snapshot = (None, None, None)
+        self.overlay_timer = None
+        self.overlay.drag_started = self.overlay_drag_started
         self.overlay_revision = 0
         self.sync_auto_done()
         self.sync_special_kibo()
@@ -186,6 +406,7 @@ class MapWindow:
         self.map_cache = None
         self.pin_images = {}
         self.pin_items = {}
+        self.map_view = None
         self.marker_view = None
         self.draw_pending = False
         self.save_pending = None
@@ -557,6 +778,7 @@ class MapWindow:
         self.tab_frames[key].pack(fill="both", expand=True)
         self.current_tab = key
         self.tab_bar.set(key)
+        self.sync_mount_worker()
         if key == "sweep":
             self.refresh_sweep_ui()
         elif key == "routes":
@@ -803,7 +1025,6 @@ class MapWindow:
         self.saved_ui_key = None
         self.refresh_saved_rows()
         self.sweep_lan_key = None
-        self.preset_map_cache = None
         self.drawings_changed()
 
     def delete_saved(self, entry):
@@ -941,7 +1162,6 @@ class MapWindow:
         toggle_route_preset(self.store.data, self.region, preset_id)
         self.refresh_preset_rows()
         self.sweep_lan_key = None
-        self.preset_map_cache = None
         self.drawings_changed()
 
     def copy_preset_to_mine(self, preset):
@@ -961,6 +1181,18 @@ class MapWindow:
         flag = getattr(self.worker, "sweep_active", None)
         if flag is not None:
             (flag.set if self.sweep.enabled else flag.clear)()
+        self.sync_mount_worker()
+
+    def sync_mount_worker(self):
+        worker = getattr(self, "worker", None)
+        if worker is None:
+            return
+        mode = getattr(self, "move_mode", "auto")
+        sweep = getattr(self, "sweep", None)
+        sweep_on = bool(sweep.enabled) if sweep is not None else True
+        tab_on = getattr(self, "current_tab", None) == "sweep"
+        pending = bool(getattr(self, "mount_pending", False))
+        worker.mount_detect_enabled = (mode == "auto") and (sweep_on or tab_on or pending)
 
     def sweep_stats(self, region):
         index = self.pois.get(region)
@@ -1019,12 +1251,15 @@ class MapWindow:
         self.set_list(self.sweep_list, points, [p.name for p in points],
                       [f"{distance(p) * METERS_PER_PIXEL[self.region]:.0f} 米" for p in points])
 
-    def sweep_changed(self, *, save=True):
+    def sweep_changed(self, *, save=True, coverage_only=False):
         self.sweep_lan_key = None
         if save:
             self.schedule_save()
-        self.dirty_layers = True
-        self.overlay_revision += 1
+        if not coverage_only:
+            self.dirty_layers = True
+            self.overlay_revision += 1
+            if hasattr(self, "sweep") and hasattr(self.sweep, "_dirty_bounds"):
+                self.sweep._dirty_bounds.clear()
         self.request_draw()
         if save:
             self.sweep_list_next = 0
@@ -1076,6 +1311,7 @@ class MapWindow:
     def set_move_mode(self, mode):
         self.move_mode = mode
         self.move_picker.set(mode)
+        self.sync_mount_worker()
         self.refresh_move_info()
 
     def redetect_mount(self):
@@ -1276,13 +1512,18 @@ class MapWindow:
         self.jump(Point(entry["id"], entry["name"] or entry["prefix"] or "闪光", CATCH_CATEGORY,
                         entry["x"], entry["y"]))
 
+    @staticmethod
+    def pin_bitmap(category, done, style):
+        image = pin(category, done, style)
+        if widgets.SCALE > 1.05:
+            size = round(image.width * widgets.SCALE)
+            image = image.resize((size, size), resample=3)
+        return image
+
     def pin_image(self, category, done=False):
         key = category, done
         if key not in self.pin_images:
-            image = pin(*key, self.pin_style())
-            if widgets.SCALE > 1.05:  # 高分屏下图标同比放大
-                size = round(image.width * widgets.SCALE)
-                image = image.resize((size, size), resample=3)  # 3 = LANCZOS
+            image = self.pin_bitmap(*key, self.pin_style())
             self.pin_images[key] = ImageTk.PhotoImage(image, master=self.root)
         return self.pin_images[key]
 
@@ -1390,6 +1631,7 @@ class MapWindow:
         self.schedule_save()
         self.rebuild_filters()
         self.dirty_layers = True
+        self.publish_auto_mark_targets()
         self.refresh_nearby()
         self.request_draw()
 
@@ -1671,6 +1913,7 @@ class MapWindow:
 
     def hidden_points_changed(self):
         self.update_poi_index(self.region)
+        self.publish_auto_mark_targets()
         self.select_point(None)
         self.refresh_extras()
         self.last_nearby = float("-inf")
@@ -2012,6 +2255,7 @@ class MapWindow:
     def refresh_completion(self, hide_selected):
         self.overlay_revision += 1
         self.lan_dirty = True
+        self.publish_auto_mark_targets()
         self.update_undo_button()
         self.select_point(None if hide_selected and self.hide_done.get() else self.selected)
         self.rebuild_filters()
@@ -2662,11 +2906,78 @@ class MapWindow:
     def wheel(self, event):
         self.adjust_zoom(event.delta/120, (event.x, event.y))
 
+    def _cancel_zoom_preview(self):
+        timer = getattr(self, "zoom_settle_timer", None)
+        if timer is not None:
+            self.root.after_cancel(timer)
+            self.zoom_settle_timer = None
+        self._zoom_preview = False
+        self._zoom_snap = None
+
+    def _finish_zoom_preview(self):
+        self._cancel_zoom_preview()
+        self.marker_view = None
+        if _should_defer_draw(self):
+            self.draw_deferred = True
+            return
+        self.draw()
+
+    def _draw_zoom_preview(self, width, height, zoom, layer_key):
+        snap = getattr(self, "_zoom_snap", None)
+        if (snap is None or snap[0] != self.region or snap[1] != layer_key
+                or self.dirty_layers or self.drawings_dirty
+                or getattr(self, "draw_mode", None) or self.map_view is None):
+            self._cancel_zoom_preview()
+            return False
+        _, _, snap_rgb, snap_center, snap_zoom, snap_w, snap_h = snap
+        scale = zoom / snap_zoom
+        tx = (snap_center[0] - self.center[0]) * zoom + width / 2 - scale * snap_w / 2
+        ty = (snap_center[1] - self.center[1]) * zoom + height / 2 - scale * snap_h / 2
+        matrix = np.array([[scale, 0.0, tx], [0.0, scale, ty]], dtype=np.float32)
+        bg_rgb = _rgb_tuple(C.CANVAS)
+        buf = getattr(self, "_zoom_buf", None)
+        if buf is None or buf.shape != (height, width, 3):
+            buf = self._zoom_buf = np.empty((height, width, 3), dtype=np.uint8)
+        covers_all = (tx <= 0.5 and ty <= 0.5
+                      and tx + scale * snap_w >= width - 0.5
+                      and ty + scale * snap_h >= height - 0.5)
+        if covers_all:
+            cv2.warpAffine(snap_rgb, matrix, (width, height), dst=buf,
+                           flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=bg_rgb)
+        else:
+            data = self.maps.get(self.region)
+            _, _, outer = self.region_layers()
+            fast_terrain_rgb(data, self.center, zoom, width, height, bg_rgb, C.name,
+                             region=self.region, outer=outer, dst=buf)
+            cv2.warpAffine(snap_rgb, matrix, (width, height), dst=buf,
+                           flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_TRANSPARENT)
+        self.map_view.show_preview(buf)
+        if self.selected and self.map_view.contains(self.selected):
+            x, y = screen_point(self.selected.x, self.selected.y, self.center, zoom, width, height)
+            self.canvas.coords(self.ring, x - 13, y - 13, x + 13, y + 13)
+            self.canvas.itemconfigure(self.ring, state="normal")
+        else:
+            self.canvas.itemconfigure(self.ring, state="hidden")
+        return True
+
     def adjust_zoom(self, steps, anchor=None):
         old = self.view_zoom()
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         minimum = min(.08, width/SIZE, height/SIZE)
         zoom = min(5, max(minimum, old * 1.16**steps))
+        if (zoom != old and not getattr(self, "draw_mode", None)
+                and self.map_view is not None and self.map_view.tiles
+                and min(width, height) > 1):
+            if getattr(self, "_zoom_snap", None) is None:
+                snap = self.map_view.snapshot_rgb(width, height, _rgb_tuple(C.CANVAS))
+                if snap is not None:
+                    self._zoom_snap = (self.region, self.sweep_draw_key, *snap)
+            if getattr(self, "_zoom_snap", None) is not None:
+                self._zoom_preview = True
+                timer = getattr(self, "zoom_settle_timer", None)
+                if timer is not None:
+                    self.root.after_cancel(timer)
+                self.zoom_settle_timer = self.root.after(ZOOM_SETTLE_MS, self._finish_zoom_preview)
         if self.fix is None:
             self.preview_zoom = zoom
         else:
@@ -2681,6 +2992,8 @@ class MapWindow:
         self.request_draw()
 
     def press(self, event):
+        if getattr(self, "_zoom_preview", False):
+            self._finish_zoom_preview()
         if getattr(self, "quick_card_open", None):
             self.close_quick_card()
         self.canvas.focus_set()
@@ -2711,11 +3024,12 @@ class MapWindow:
         x, y, start_x, start_y, zoom = self.drag_origin
         if not self.dragged and math.hypot(event.x-x, event.y-y) < 4:
             return
-        self.dragged = True
-        self.follow = False
-        self.update_follow()
+        if not self.dragged:
+            self.dragged = True
+            self.follow = False
+            self.update_follow()
+            self.hide_tooltip()
         self.center = self.clamped(start_x-(event.x-x)/zoom, start_y-(event.y-y)/zoom)
-        self.hide_tooltip()
         self.request_draw()
 
     def release(self, event):
@@ -2733,8 +3047,16 @@ class MapWindow:
         self.drag_origin = None
 
     def hit(self, event):
-        items = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
-        return next((self.pin_items[item] for item in reversed(items) if item in self.pin_items), None)
+        if getattr(self, "_zoom_preview", False):
+            self._finish_zoom_preview()
+        if self.pin_items:
+            items = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
+            for item in reversed(items):
+                if item in self.pin_items:
+                    return self.pin_items[item]
+        if self.map_view:
+            return self.map_view.hit(event.x, event.y)
+        return None
 
     def double(self, event):
         self.drag_origin = None
@@ -3233,6 +3555,8 @@ class MapWindow:
         self.root.wm_attributes("-topmost", enabled)
         self.store.data["main_topmost"] = enabled
         self.topmost_button.update_label("📌", enabled)
+        if enabled and getattr(self, "draw_deferred", False):
+            self.request_draw()
         self.schedule_save()
 
     def apply_main_opacity(self):
@@ -3277,6 +3601,28 @@ class MapWindow:
         for button in self.auto_done_buttons:
             button.update_label(AUTO_DONE_LABEL, active)
         self.publish_auto_done_options()
+        self.publish_auto_mark_targets()
+
+    def publish_auto_mark_targets(self):
+        worker = getattr(self, "worker", None)
+        store = getattr(self, "store", None)
+        if worker is None or store is None:
+            return
+        pois = getattr(self, "pois", None) or {}
+        filters = store.data.get("filters", {})
+        auto_enabled = bool(store.data.get("auto_done", True))
+        done_by_region = {region: store.done(region) for region in pois}
+        hidden_by_region = {region: store.hidden(region) for region in pois}
+        undone = getattr(self, "auto_undone", None) or {}
+        if not auto_enabled:
+            worker.auto_mark_targets = {}
+        elif getattr(self, "source_pois", None) or pois:
+            worker.auto_mark_targets = build_auto_target_snapshot(
+                pois, filters, done_by_region, undone, hidden_by_region,
+                auto_enabled=True, categories=ALL_AUTO_CATEGORIES,
+            )
+        else:
+            worker.auto_mark_targets = None
 
     def toggle_special_kibo(self, key):
         self.store.data[key] = not self.store.data[key]
@@ -3390,7 +3736,37 @@ class MapWindow:
     def publish_auto_done_options(self):
         overlay = self.overlay
         occludes = overlay.shown and (not overlay.settings["exclude_capture"] or overlay.affinity_error)
-        self.worker.auto_done_options = self.store.data["auto_done"], overlay.rect if occludes else None
+        # A dragged overlay can cross the minimap between capture samples.
+        rect = overlay.client if overlay.drag else overlay.rect
+        self.worker.auto_done_options = self.store.data["auto_done"], rect if occludes else None
+
+    def overlay_drag_started(self):
+        self.publish_auto_done_options()
+        self.schedule_overlay_tick()
+
+    def schedule_overlay_tick(self):
+        overlay = self.overlay
+        if self.overlay_timer is None and overlay.shown and (overlay.drag or overlay.motion):
+            delay = 16 if overlay.drag else round(1000 * OVERLAY_FRAME_INTERVAL)
+            self.overlay_timer = self.root.after(delay, self.overlay_tick)
+
+    def overlay_tick(self):
+        self.overlay_timer = None
+        overlay = self.overlay
+        if not overlay.shown:
+            return
+        now = perf_counter()
+        if overlay.drag:
+            if overlay.drag[-1]:
+                overlay.update(now, self.overlay_snapshot, self.fix, self.heading, self.maps,
+                               self.visible_pins, self.overlay_revision)
+            else:
+                overlay.move_drag(now)
+            self.publish_auto_done_options()
+        elif overlay.motion:
+            overlay.draw(now, *overlay.rect[2:], self.fix is None, self.maps,
+                         self.visible_pins, self.overlay_revision)
+        self.schedule_overlay_tick()
 
     def poll_overlay(self, now):
         while True:
@@ -3416,6 +3792,7 @@ class MapWindow:
         self.overlay.update(now, self.overlay_snapshot, self.fix, self.heading, self.maps,
                             self.visible_pins, self.overlay_revision)
         self.publish_auto_done_options()
+        self.schedule_overlay_tick()
         if self.startup_hotkey_pending:
             self.startup_hotkey_pending = False
             if not self.overlay.shown:
@@ -4377,6 +4754,7 @@ class MapWindow:
                     self.pois = {}
                     for region in payload:
                         self.update_poi_index(region)
+                    self.publish_auto_mark_targets()
                     self.refresh_extras()
                     self.dirty_layers = True
                     self.request_draw()
@@ -4431,7 +4809,10 @@ class MapWindow:
                     day = self.sweep.day
                     if self.sweep.record(
                             fix.region, fix.x, fix.y, mono=sampled, mounted=mounted):
-                        self.sweep_changed(save=day != self.sweep.day)
+                        if day != self.sweep.day:
+                            self.sweep_changed()
+                        else:
+                            self.sweep_changed(save=False, coverage_only=True)
                 elif event == "mount_state":
                     generation, mounted = payload
                     if generation == self.generation:
@@ -4477,12 +4858,6 @@ class MapWindow:
             now = perf_counter()
             self.expire_search_hint(now)
             self.refresh_daily_explore(now)
-            if self.current_tab == "sweep" and now >= self.sweep_list_next:
-                self.sweep_list_next = now + 1
-                self.refresh_sweep_ui()
-            elif self.current_tab == "routes" and now >= self.sweep_list_next:
-                self.sweep_list_next = now + 1
-                self.refresh_routes_ui()
             self.poll_overlay(now)
             self.poll_lan(now)
             self.poll_update()
@@ -4490,18 +4865,35 @@ class MapWindow:
             if (self.migration_card is not None and not self.migration_card_manual
                     and self.store.has_progress()):
                 self.close_migration_card()
-            if self.current_tab == "nearby":
-                self.refresh_nearby()
-            if self.fix and self.follow:
-                dx, dy = self.fix.x-self.center[0], self.fix.y-self.center[1]
-                if dx or dy:
-                    if math.hypot(dx, dy)*self.view_zoom() < .8:
+            deferred = _should_defer_draw(self)
+            was_deferred = bool(getattr(self, "draw_deferred", False))
+            if deferred:
+                self.draw_deferred = True
+                if self.fix and self.follow:
+                    self.center = self.fix.x, self.fix.y
+            else:
+                if was_deferred:
+                    self.draw_deferred = False
+                    self.sweep_list_next = 0
+                    if self.fix and self.follow:
                         self.center = self.fix.x, self.fix.y
-                    else:
-                        self.center = self.center[0]+dx*.33, self.center[1]+dy*.33
                     self.request_draw()
-            if getattr(self, "draw_deferred", False) and self.root.state() != "iconic":
-                self.request_draw()
+                elif self.fix and self.follow:
+                    dx, dy = self.fix.x-self.center[0], self.fix.y-self.center[1]
+                    if dx or dy:
+                        if math.hypot(dx, dy)*self.view_zoom() < .8:
+                            self.center = self.fix.x, self.fix.y
+                        else:
+                            self.center = self.center[0]+dx*.33, self.center[1]+dy*.33
+                        self.request_draw()
+                if self.current_tab == "sweep" and now >= self.sweep_list_next:
+                    self.sweep_list_next = now + 1
+                    self.refresh_sweep_ui()
+                elif self.current_tab == "routes" and now >= self.sweep_list_next:
+                    self.sweep_list_next = now + 1
+                    self.refresh_routes_ui()
+                if self.current_tab == "nearby":
+                    self.refresh_nearby()
         finally:
             self.poll_timer = self.root.after(40, self.poll)
 
@@ -4509,54 +4901,154 @@ class MapWindow:
         if self.sweep.ensure_fresh_day():
             self.sweep_changed()
         elif self.sweep.flush_coverage(now):
-            self.sweep_changed(save=False)
+            self.sweep_changed(save=False, coverage_only=True)
         if any(grid.save_due is not None and now >= grid.save_due for grid in self.sweep.grids.values()):
             self.schedule_save()
 
     def request_draw(self):
-        if getattr(self, "draw_deferred", False) and self.root.state() == "iconic":
+        if _should_defer_draw(self):
+            self.draw_deferred = True
             return
         if not self.draw_pending:
             self.draw_pending = True
             self.draw_timer = self.root.after_idle(self.draw)
 
-    def draw_map(self, data, width, height, zoom):
-        c = self.canvas
-        if not data:
-            c.itemconfigure(self.map_item, image="")
-            self.map_cache = None
-            return
-        margin = 72
-        sweep_version, cells = self.explore_view(self.region)
-        uncovered = self.uncovered_view(self.region, zoom)
-        layers = self.region_layers()
-        spawn_version, spawn = self.spawn_view(self.region)
-        key = (data, width, height, zoom, self.region, sweep_version, self.current_tab == "sweep",
-               self.sweep.version if uncovered else None, spawn_version, C.name, layers)
-        cached = self.map_cache
-        if cached and cached[0] == key:
-            dx = (cached[1][0]-self.center[0])*zoom
-            dy = (cached[1][1]-self.center[1])*zoom
-            if max(abs(dx), abs(dy)) <= margin-2:
-                c.coords(self.map_item, cached[2]+round(dx), cached[3]+round(dy))
-                return
-        visible = viewport_image(data, self.center, zoom, width+margin*2, height+margin*2,
-                                 cells, C.name, uncovered,
-                                 region=self.region, region_layers=layers, spawn=spawn, spawn_cache=self.spawn_cache)
-        if visible:
-            image, x, y = visible
-            self.map_photo = ImageTk.PhotoImage(image, master=self.root)
-            c.itemconfigure(self.map_item, image=self.map_photo)
-            c.coords(self.map_item, x-margin, y-margin)
-            self.map_cache = key, self.center, x-margin, y-margin
-        else:
-            c.itemconfigure(self.map_item, image="")
-            self.map_cache = None
+    def draw_tiles(self, width, height, zoom, layer_key):
+        editing = bool(getattr(self, "draw_mode", None))
+        region = self.region
+        data = self.maps.get(region)
+        key = region, data, zoom, layer_key, editing
+        if self.map_view is None:
+            self.map_view = MapTiles(self.canvas, self.map_item)
+        view = self.map_view
+        if self.map_cache != key or self.dirty_layers or self.drawings_dirty:
+            coverage_only_update = (
+                self.map_cache is not None
+                and not self.dirty_layers
+                and not self.drawings_dirty
+                and isinstance(layer_key, tuple)
+                and len(layer_key) == 5
+                and isinstance(self.map_cache[3], tuple)
+                and len(self.map_cache[3]) == 5
+                and self.map_cache[0] == region
+                and self.map_cache[1] is data
+                and self.map_cache[2] == zoom
+                and self.map_cache[4] == editing
+                and self.map_cache[3][1:] == layer_key[1:]
+                and not layer_key[1]
+            )
+            sweep = getattr(self, "sweep", None)
+            if coverage_only_update:
+                cells = self.explore_view(region)[1]
+                dirty_box = sweep.consume_dirty_bounds(region) if hasattr(sweep, "consume_dirty_bounds") else None
+                if view.cells is None and cells is None:
+                    pass
+                elif dirty_box is not None and cells is not None:
+                    view.cells = cells
+                    view.invalidate_bounds(dirty_box, zoom)
+                else:
+                    view.clear()
+                    view.cells = cells
+                self.map_cache = key
+            else:
+                view.clear()
+                if hasattr(sweep, "consume_dirty_bounds"):
+                    sweep.consume_dirty_bounds(region)
+                self.map_cache = key
+                view.catches = self.visible_catches(region)
+
+                def bounds(strokes):
+                    points = [p for stroke in strokes for p in stroke["points"]]
+                    if not points:
+                        return 0, 0, 0, 0
+                    xs, ys = zip(*points)
+                    return min(xs)*zoom, min(ys)*zoom, max(xs)*zoom, max(ys)*zoom
+
+                view.presets = [(p, bounds(p["strokes"])) for p in self.shown_presets(region)]
+                view.strokes = [] if editing else [(s, bounds([s])) for s in self.drawings()]
+                view.cells = self.explore_view(region)[1]
+                view.uncovered = self.uncovered_view(region, zoom)
+                view.spawn = self.spawn_view(region)[1]
+                view.layers = self.region_layers()
+                view.style = self.pin_style()
+        size = MAP_TILE_SIZE
+
+        def paint(left, top):
+            center = (left + size/2) / zoom, (top + size/2) / zoom
+            image = Image.new("RGB", (size, size), C.CANVAS)
+            if data:
+                # Supply neighbors for exploration and spawn outlines at tile seams.
+                pad = 8
+                span = size + 2 * pad
+                visible = viewport_image(data, center, zoom, span, span, view.cells, C.name,
+                                         view.uncovered, region=region, region_layers=view.layers,
+                                         spawn=view.spawn, spawn_cache=self.spawn_cache)
+                if visible:
+                    crop, x, y = visible
+                    image.paste(crop, (x - pad, y - pad))
+
+            def touches(box):
+                return (box[2] >= left - 32 and box[3] >= top - 32
+                        and box[0] < left + size + 32 and box[1] < top + size + 32)
+
+            presets = [p for p, box in view.presets if touches(box)]
+            if presets:
+                layer = preset_route_layer(presets, center, zoom, size, size, allow_empty=True)
+                if layer is not None:
+                    image.paste(layer, (0, 0), layer)
+            if view.strokes:
+                draw_lines(image, (s for s, box in view.strokes if touches(box)),
+                           center, zoom, size, size)
+            if editing:
+                return image, []
+            # Include the entire spacing cell of every icon touching the edge.
+            extent = size + 2 * (28 + px(16))
+            points, done = self.visible_pins(region, center, zoom, extent, extent,
+                                             self.selected, max_points=None)
+            hits = []
+            for p in points:
+                icon_key = p.category, p.id in done
+                icon = view.icons.get(icon_key)
+                if icon is None:
+                    icon = view.icons[icon_key] = self.pin_bitmap(*icon_key, view.style)
+                x = round(p.x * zoom) - left - icon.width // 2
+                y = round(p.y * zoom) - top - icon.height // 2
+                if x >= size or y >= size or x + icon.width <= 0 or y + icon.height <= 0:
+                    continue
+                image.paste(icon, (x, y), icon)
+                hits.append((x, y, x + icon.width, y + icon.height, p))
+            if view.catches:
+                painter = ImageDraw.Draw(image)
+                for entry in view.catches:
+                    x = round(entry["x"] * zoom) - left
+                    y = round(entry["y"] * zoom) - top
+                    painter.polygon(((x, y-7), (x+7, y), (x, y+7), (x-7, y)),
+                                    fill=C.ACCENT, outline=C.CANVAS)
+            return image, hits
+
+        view.pan(self.center, zoom, width, height, paint)
+        if not editing:
+            if self.dirty_layers or self.pin_items:
+                self.canvas.delete("pin")
+                self.canvas.delete("catch-marker")
+                self.pin_items.clear()
+            if self.drawing_items:
+                self.canvas.delete("drawing")
+                self.drawing_items.clear()
+                self.route_geometry = None
+            self.drawings_dirty = False
+            if self.selected and view.contains(self.selected):
+                x = round(self.selected.x * zoom) - view.left
+                y = round(self.selected.y * zoom) - view.top
+                self.canvas.coords(self.ring, x-13, y-13, x+13, y+13)
+                self.canvas.itemconfigure(self.ring, state="normal")
+            else:
+                self.canvas.itemconfigure(self.ring, state="hidden")
 
     def draw(self):
         self.draw_pending = False
         # Keep the invalidation pending until the window can paint again.
-        self.draw_deferred = self.root.state() == "iconic"
+        self.draw_deferred = _should_defer_draw(self)
         if self.draw_deferred:
             return
         c = self.canvas
@@ -4564,8 +5056,12 @@ class MapWindow:
         if min(width, height) <= 1:
             return
         zoom = self.view_zoom()
-        c.delete("uncovered-hint")
-        if self.current_tab == "sweep" and zoom > UNCOVERED_MAX_ZOOM:
+        hint_key = (width, height, C.name) if self.current_tab == "sweep" and zoom > UNCOVERED_MAX_ZOOM else None
+        hint_changed = hint_key != getattr(self, "uncovered_hint_key", None)
+        if hint_changed:
+            c.delete("uncovered-hint")
+            self.uncovered_hint_key = hint_key
+        if hint_changed and hint_key:
             hint = c.create_text(width-px(12), height-px(12), anchor="se", fill=C.TEXT,
                                  text="缩小地图查看未扫点位", font=widgets.FONT, tags="uncovered-hint")
             x1, y1, x2, y2 = c.bbox(hint)
@@ -4576,20 +5072,23 @@ class MapWindow:
         changed_view = view != self.marker_view
         layer_key = (self.sweep.version, self.current_tab == "sweep", self.spawn_view(self.region)[0],
                      C.name, self.region_layers())
-        if changed_view or layer_key != self.sweep_draw_key:
-            self.draw_map(self.maps.get(self.region), width, height, zoom)
-            self.sweep_draw_key = layer_key
+        if changed_view or layer_key != self.sweep_draw_key or self.drawings_dirty or self.dirty_layers:
+            if not (getattr(self, "_zoom_preview", False)
+                    and self._draw_zoom_preview(width, height, zoom, layer_key)):
+                self.draw_tiles(width, height, zoom, layer_key)
+                self.sweep_draw_key = layer_key
 
         def screen(x, y):
             return screen_point(x, y, self.center, zoom, width, height)
 
         if changed_view or self.dirty_layers:
-            self.draw_pins(screen, width, height, zoom)
-            c.delete("catch-marker")
-            for entry in self.visible_catches(self.region):
-                x, y = screen(entry["x"], entry["y"])
-                c.create_polygon(x, y-7, x+7, y, x, y+7, x-7, y,
-                                 fill=C.ACCENT, outline=C.CANVAS, tags="catch-marker")
+            if self.draw_mode:
+                self.draw_pins(screen, width, height, zoom)
+                c.delete("catch-marker")
+                for entry in self.map_view.catches:
+                    x, y = screen(entry["x"], entry["y"])
+                    c.create_polygon(x, y-7, x+7, y, x, y+7, x-7, y,
+                                     fill=C.ACCENT, outline=C.CANVAS, tags="catch-marker")
             self.marker_view = view
             self.dirty_layers = False
             scale_key = self.region, zoom, C.name
@@ -4602,8 +5101,7 @@ class MapWindow:
             c.tag_raise(self.tooltip_box)
             c.tag_raise(self.tooltip)
 
-        if changed_view or self.drawings_dirty:
-            self.draw_presets(width, height, zoom)
+        if self.draw_mode and (changed_view or self.drawings_dirty):
             self.draw_drawings(screen, view)
         self.draw_trail(screen)
         if self.done_flash and self.done_flash[0] == self.region:
@@ -4854,6 +5352,9 @@ class MapWindow:
             self.set_draw_mode("pen")
 
     def set_draw_mode(self, mode):
+        if bool(self.draw_mode) != bool(mode):
+            self.dirty_layers = self.drawings_dirty = True
+            self.request_draw()
         self.draw_mode = mode
         self.stroke = self.straight_anchor = None
         self.stroke_corners = set()
@@ -4927,8 +5428,9 @@ class MapWindow:
         if not self.pan_origin:
             return
         x, y, start_x, start_y, zoom = self.pan_origin
-        self.follow = False
-        self.update_follow()
+        if self.follow:
+            self.follow = False
+            self.update_follow()
         self.center = self.clamped(start_x-(event.x-x)/zoom, start_y-(event.y-y)/zoom)
         self.request_draw()
 
@@ -5066,33 +5568,6 @@ class MapWindow:
         self.schedule_save()
         self.request_draw()
 
-    def draw_presets(self, width, height, zoom):
-        c = self.canvas
-        if not hasattr(self, "preset_map_item"):
-            self.preset_map_item = c.create_image(0, 0, anchor="nw")
-            c.tag_raise(self.preset_map_item, self.map_item)
-        presets = self.shown_presets(self.region)
-        if not presets:
-            if self.preset_map_cache is not None or c.itemcget(self.preset_map_item, "image"):
-                c.itemconfigure(self.preset_map_item, image="")
-                self.preset_photo = None
-            self.preset_map_cache = None
-            return
-        margin = PRESET_VIEW_MARGIN
-        key = (self.region, width, height, zoom, tuple(map(id, presets)))
-        cached = self.preset_map_cache
-        if cached and key == cached[0]:
-            dx = (cached[1][0] - self.center[0]) * zoom
-            dy = (cached[1][1] - self.center[1]) * zoom
-            if max(abs(dx), abs(dy)) <= margin - 2:
-                c.coords(self.preset_map_item, round(dx) - margin, round(dy) - margin)
-                return
-        image = preset_route_layer(presets, self.center, zoom, width + 2 * margin, height + 2 * margin)
-        self.preset_photo = ImageTk.PhotoImage(image, master=self.root)
-        c.itemconfigure(self.preset_map_item, image=self.preset_photo)
-        c.coords(self.preset_map_item, -margin, -margin)
-        self.preset_map_cache = key, self.center
-
     def draw_drawings(self, screen, view=None):
         """把本区域的线画到画布上：深色描边 + 彩色主线 + 末端箭头，位于底图之上、点位之下。"""
         c = self.canvas
@@ -5137,18 +5612,27 @@ class MapWindow:
                     c.coords(item, *coords)
                     c.itemconfigure(item, arrow=arrow)
         for shadow, line in self.drawing_items.values():
-            c.tag_raise(shadow, getattr(self, "preset_map_item", self.map_item))
+            c.tag_raise(shadow, self.map_item)
             c.tag_raise(line, shadow)
         self.drawings_dirty = False
 
     def draw_trail(self, screen):
         """用深色描边提高轨迹在亮底图上的可见度。"""
         c = self.canvas
+        key = (self.region, self.view_zoom(), self.canvas.winfo_width(), self.canvas.winfo_height(),
+               C.name, tuple(self.trail))
+        origin = screen(0, 0)
+        cached = getattr(self, "trail_view", None)
+        self.trail_view = key, origin
+        if cached and cached[0] == key:
+            if cached[1] != origin and self.trail_items:
+                c.move("trail", origin[0] - cached[1][0], origin[1] - cached[1][1])
+            return
         points = [screen(*p) for p in self.trail]
         segments = max(0, len(points)-1)
         while len(self.trail_items) < segments:
-            under = c.create_line(0, 0, 0, 0, width=px(5), capstyle="round")
-            item = c.create_line(0, 0, 0, 0, width=px(3), capstyle="round")
+            under = c.create_line(0, 0, 0, 0, width=px(5), capstyle="round", tags="trail")
+            item = c.create_line(0, 0, 0, 0, width=px(3), capstyle="round", tags="trail")
             c.tag_lower(under, self.trail_items[0] if self.trail_items else self.ring)
             c.tag_lower(item, self.ring)
             self.trail_under_items.append(under)
@@ -5160,7 +5644,7 @@ class MapWindow:
                     c.coords(line, *points[i], *points[i+1])
                 c.itemconfigure(line, fill=fill, state="normal" if i < segments else "hidden")
 
-    def visible_pins(self, region, center, zoom, width, height, selected=None):
+    def visible_pins(self, region, center, zoom, width, height, selected=None, *, max_points=400):
         index = self.pois.get(region)
         extras = self.extra_points(region)
         done = self.store.done(region)
@@ -5170,7 +5654,7 @@ class MapWindow:
             index = POIIndex(())
         if index:
             points = index.visible(center, zoom, width, height, filters, done,
-                                   self.hide_done.get(), extras, selected, allowed)
+                                   self.hide_done.get(), extras, selected, allowed, max_points=max_points)
         else:
             points = [p for p in extras if enabled(p.category, filters) or p == selected]
         return points, done
@@ -5204,8 +5688,8 @@ class MapWindow:
     def cancel_timers(self, event):
         if event.widget is not self.root:
             return
-        for name in ("poll_timer", "draw_timer", "save_pending", "migration_notice_timer",
-                     "done_feedback_timer", "hotkey_hint_timer", "startup_style_timer",
+        for name in ("poll_timer", "overlay_timer", "draw_timer", "zoom_settle_timer", "save_pending",
+                     "migration_notice_timer", "done_feedback_timer", "hotkey_hint_timer", "startup_style_timer",
                      "startup_guard_timer", "update_timer", "search_timer", "marker_undo_timer"):
             timer = getattr(self, name, None)
             if timer is not None:
