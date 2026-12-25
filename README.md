@@ -36,7 +36,7 @@
 - **只读截屏**：像录屏软件一样截取画面。不注入游戏、不装驱动、不读写内存、不改游戏文件、不抓包。
 - **不模拟键鼠**：不自动跑图、不自动打怪，所有操作都由你自己完成。
 - **不抢焦点**：运行时不弹窗，启动时焦点会还给游戏。
-- **源码公开**：任何人都可以检查。联网只用于检查 GitHub 新版本和下载地图素材；手机同步只在你自己的局域网内。
+- **源码公开**：任何人都可以检查。联网只用于检查和下载新版本（GitHub、Mirror酱）、下载地图素材；手机同步只在你自己的局域网内。
 - 这是非官方工具，官方规则以游戏公告为准。
 
 ## ✨ 功能
@@ -80,7 +80,8 @@
 2. 运行 `APbetterMap.exe`。首次运行会生成约 250 MB 地图缓存（十几秒）。
 3. 游戏用**窗口或无边框全屏**，保持左上角小地图可见，几秒内即可定位。
 
-- 更新：覆盖到原文件夹即可保留进度；装到新文件夹时会自动发现旧版进度并提示导入。
+- 更新：有新版时底部会提示，点开「软件更新」即可下载、校验并自动替换，进度保留。默认从 GitHub 免费下载；有 [Mirror酱](https://mirrorchyan.com/zh/projects?rid=APbetterMap&source=APbetterMap_readme) CDK 的可以填进去高速下载。
+- 手动更新：覆盖到原文件夹即可保留进度；装到新文件夹时会自动发现旧版进度并提示导入。
 - 卸载：设置、缓存、记录和日志都在 exe 所在文件夹里，删除该文件夹即可。
 - exe 未签名，Windows 可能提示「未知发布者」。请确认文件来自本项目的 GitHub Releases 后再运行。
 
@@ -89,11 +90,12 @@
 | 问题 | 处理方法 |
 | --- | --- |
 | 一直「未找到游戏」 | 5 秒后点状态栏的「手动选择游戏窗口」。TapTap、日服、台服等版本一般都能自动识别。 |
-| 云游戏 / 其他窗口 | 把游戏画面留在前台且无遮挡，点「手动选择游戏窗口」→「显示其他窗口」；小地图位置不对时用「手动选择小地图」框一下。 |
+| 网页云游戏 | 用浏览器打开官方「[云·蓝色星原](https://azurpromilia.manjuu.com/cloudgame)」，切到那个标签页就会自动识别；建议按 F11 全屏，画面越大越准。 |
+| 其他平台云游戏 / 其他窗口 | 把游戏画面留在前台且无遮挡，点「手动选择游戏窗口」→「显示其他窗口」；小地图位置不对时用「手动选择小地图」框一下。 |
 | 小地图不可见 | 关闭挡住左上角的菜单或窗口。右上角绿灯 = 已定位，黄灯 = 搜索中，灰灯 = 看不到小地图。 |
 | 截屏黑屏 | 独占全屏无法截屏，请改为窗口或无边框全屏。 |
 | 定位慢 / 偶尔跳 | 启动或传送后通常 0.5–2 秒定位，相似地形会自行纠正。室内、副本没有底图。 |
-| 会联网吗？ | 启动约 8 秒后访问一次 GitHub 检查新版本，不上传任何信息；只有点「下载素材」时才下载地图素材。 |
+| 会联网吗？ | 启动约 8 秒后访问一次 GitHub 和 Mirror酱检查新版本，不上传个人信息；填了 Mirror酱 CDK 时，CDK 只会发给 Mirror酱。更新包和地图素材要你点了才下载（开启「有新版时自动下载」除外）。 |
 
 点位可能包含尚未开放的内容。距离按「游戏 1 单位 = 1 米」换算。
 
@@ -173,7 +175,7 @@ Most suggestions from the comment section have since shipped: region borders, JP
 - **Screen capture only** — like a screen recorder. No injection, no drivers, no memory reading/writing, no game file changes, no packet capture.
 - **No input simulation** — no auto-pathing or auto-combat; you play the game yourself.
 - **No focus stealing** — no pop-ups; focus returns to the game on launch.
-- **Open source** — network access is only used to check GitHub for updates and download map assets; phone sync stays on your local network.
+- **Open source** — network access is only used to check and download updates (GitHub / MirrorChyan), and download map assets; phone sync stays on your local network.
 - This is an unofficial tool; the game's official rules take precedence.
 
 ## ✨ Features

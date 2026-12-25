@@ -113,6 +113,11 @@ def detect_minimap(client_bgr, client_size=None):
 
 def game_viewport(frame):
     """Return the stream rectangle as (left, top, width, height)."""
+    return next(iter(viewport_candidates(frame)), None)
+
+
+def viewport_candidates(frame):
+    """所有可能的游戏画面矩形，最像 16:9 且最大的在前。浏览器的标签栏、侧栏也有纹理，第一个不一定对。"""
     height, width = frame.shape[:2]
 
     def edges(lines):
@@ -130,7 +135,7 @@ def game_viewport(frame):
                 [int(i) for i in trailing if i > .7 * len(lines)])
 
     if width < 640 or height < 360:
-        return None
+        return []
     tops, bottoms = edges(frame)
     lefts, rights = edges(frame[height//3:height*2//3].swapaxes(0, 1))
     candidates = []
@@ -144,24 +149,42 @@ def game_viewport(frame):
                     w = right - left
                     if w >= 640 and abs(w / h - 16 / 9) <= .09:
                         candidates.append((left, top, w, h))
-    return min(candidates, key=lambda rect: (abs(rect[2] / rect[3] - 16 / 9),
-                                            -rect[2] * rect[3]), default=None)
+    candidates.sort(key=lambda rect: (abs(rect[2] / rect[3] - 16 / 9), -rect[2] * rect[3]))
+    # 工具栏的文字紧贴着游戏画面时，上边会偏高几个像素：左右和下边可信，按 16:9 反推上边再补一份。
+    snapped = []
+    for left, top, w, h in candidates:
+        exact = round(w * 9 / 16)
+        if exact >= 360 and 2 < h - exact:
+            snapped.append((left, top + h - exact, w, exact))
+    return candidates + snapped
+
+
+VIEWPORT_TRIES = 12
 
 
 def calibrate_cloud_minimap(frame):
-    viewport = game_viewport(frame)
-    if viewport is not None:
+    viewports = viewport_candidates(frame)[:VIEWPORT_TRIES]
+
+    def attempt(viewport, prior, hough):
         left, top, width, height = viewport
         view = frame[top:top+height, left:left+width]
-        # 云游戏可能是手机版或电脑版界面：先只在两种固定位置找，都不像再用电脑版位置做霍夫搜索。
-        for prior, hough in ((mobile_prior_circle(width, height), False),
-                             (prior_circle(width, height), False), (None, True)):
-            detection, source = calibrate_minimap(view, prior=prior, use_hough=hough)
-            if detection is not None:
-                x, y, radius, score = detection
-                return (x + left, y + top, radius, score), source, viewport
+        detection, source = calibrate_minimap(view, prior=prior and prior(width, height), use_hough=hough)
+        if detection is None:
+            return None
+        x, y, radius, score = detection
+        return (x + left, y + top, radius, score), source, viewport
+
+    # 云游戏可能是手机版或电脑版界面：先只在两种固定位置找，都不像再用电脑版位置做霍夫搜索。
+    # 网页的标签栏、侧栏会让第一个矩形偏大，所以每个候选画面都试一遍固定位置。
+    for viewport in viewports:
+        for prior in (mobile_prior_circle, prior_circle):
+            if found := attempt(viewport, prior, False):
+                return found
+    if viewports and (found := attempt(viewports[0], None, True)):
+        return found
     detection, source = calibrate_minimap(frame, wide_search=True)
-    return detection, source, viewport
+    # 所有候选画面都对不上小地图：矩形不可信，不拿它去算按钮、结算文字的位置。
+    return detection, source, None if detection is not None else next(iter(viewports), None)
 
 
 def calibrate_minimap(client_bgr, client_size=None, cached=None, *, prefer_hough=False,

@@ -64,14 +64,22 @@ Name: "{autodesktop}\蓝原更好的地图"; Filename: "{app}\APbetterMap.exe"; 
 
 [Run]
 Filename: "{app}\APbetterMap.exe"; Description: "立即运行 蓝原更好的地图"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+; 软件内更新：静默安装（/SILENT /RELAUNCH=1）完成后重新打开
+Filename: "{app}\APbetterMap.exe"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent; Check: Relaunch
 
 [UninstallDelete]
 ; 运行时生成的缓存和日志总是删除；进度（data\、config.json）卸载时询问
 Type: filesandordirs; Name: "{app}\maps\cache"
 Type: filesandordirs; Name: "{app}\maps\tiles\xll"
 Type: filesandordirs; Name: "{app}\logs"
+Type: filesandordirs; Name: "{app}\.apb-update"
 
 [Code]
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if (CurUninstallStep = usPostUninstall) and not UninstallSilent then

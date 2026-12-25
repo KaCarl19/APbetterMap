@@ -16,7 +16,7 @@ import webbrowser
 from PIL import Image, ImageTk
 
 from .automark import AUTO_RADIUS, CATEGORIES_BY_HINT, FIX_MAX_AGE
-from .capture import (ENGINE_CLASSES, GameWindowPreference, ancestor, browser_window, foreground, web_browser,
+from .capture import (CLOUD_GAME_URL, ENGINE_CLASSES, GameWindowPreference, ancestor, browser_window, foreground, web_browser,
                       game_window_choices, is_window, mouse_down, preferred_game_window, set_foreground,
                       show_window, suppress_startup_activation)
 from .config import save
@@ -43,6 +43,7 @@ from .store import (DRAW_COLORS, MAIN_OPACITY_MAX, MAIN_OPACITY_MIN, MAIN_OPACIT
                     shown_saved_routes, toggle_saved_route, write_marker_file)
 from .drawing import new_stroke
 from .theme import C, apply_theme, dark_title, recolor, set_noactivate, set_palette
+from .update_card import UpdateCard
 from .version import VERSION
 from . import widgets
 from .widgets import (DarkList, Pill, Row, SearchField, Segmented, StatusChip, layer_groups, rounded,
@@ -177,7 +178,8 @@ class MapWindow:
         self.fix = self.heading = self.selected = None
         self.trail = deque(maxlen=35)
         self.undo_stack = deque(maxlen=30)  # (区域, 点位 id 或 None, 原完成状态或批量快照)
-        self.update_events = __import__("queue").SimpleQueue()
+        self.closed = False
+        self.update_card = UpdateCard(self)
         self.center = (SIZE/2, SIZE/2)
         self.drag_origin = self.preview_zoom = None
         self.follow = True
@@ -365,8 +367,7 @@ class MapWindow:
         qualifier.pack(side="right", before=self.status_label)
         self.update_link = tk.Label(status_bar, bg=C.STATUS, fg=C.ACCENT, cursor="hand2",
                                     font=("Microsoft YaHei UI", 9, "underline"))
-        self.update_page = None
-        self.update_link.bind("<Button-1>", lambda _: self.update_page and webbrowser.open(self.update_page))
+        self.update_link.bind("<Button-1>", lambda _: self.update_card.open())
         self.assets_offer = Pill(status_bar, self.place_assets_card, "下载点位", compact=True,
                                  background=C.STATUS)
 
@@ -2348,14 +2349,17 @@ class MapWindow:
             self.announcement_card.lift()
             return
         card = self.announcement_card = ttk.Frame(self.canvas, padding=(px(14), px(10)), relief="solid")
-        ttk.Label(card, text=f"新版公告 · v{VERSION}",
-                  font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
+        title = ttk.Frame(card)
+        title.pack(fill="x")
+        ttk.Label(title, text=f"新版公告 · v{VERSION}",
+                  font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        Pill(title, lambda: (close(), self.update_card.open()), "检查更新", compact=True).pack(side="right")
         actions = ttk.Frame(card)
         actions.pack(side="bottom", fill="x")
         content = ttk.Frame(card)
         content.pack(fill="both", expand=True, pady=(px(8), px(10)))
         scroll = ttk.Scrollbar(content, orient="vertical")
-        message = tk.Text(content, height=9, width=1, wrap="word", borderwidth=0,
+        message = self.announcement_text = tk.Text(content, height=16, width=1, wrap="char", borderwidth=0,
                           bg=C.CARD_ELEVATED, fg=C.TEXT, font=widgets.FONT,
                           padx=px(6), pady=px(4), yscrollcommand=scroll.set)
         scroll.configure(command=message.yview)
@@ -2370,21 +2374,27 @@ class MapWindow:
 
         for widget in (card, content, message, scroll, actions):
             widget.bind("<MouseWheel>", scroll_announcement)
-        message.tag_configure("group", font=("Microsoft YaHei UI", 15, "bold"), foreground=C.ACCENT,
+        message.tag_configure("group", font=("Microsoft YaHei UI", 15, "bold"),
                               spacing1=px(2), spacing3=px(2))
-        message.tag_configure("group_hint", foreground=C.MUTED)
+        self.color_announcement()
         message.tag_configure("heading", font=("Microsoft YaHei UI", 10, "bold"), spacing1=px(4))
         message.insert("end", "反馈 QQ 群 697437136\n", "group")
         message.insert("end", "遇到问题请进群反馈，注明软件版本、游戏渠道、窗口模式和复现步骤。"
                               "可随时点击底部「保存诊断」并附上文件，发送前请检查个人信息。\n\n", "group_hint")
         for heading, lines in (
                 ("更新内容", (
-                    "手动选择小地图支持云游戏和任何手动选择的窗口，按窗口大小保存，最大化 / 还原后自动换算。",)),
+                    "支持官方网页云游戏：浏览器打开「云·蓝色星原」并切到那个标签页，就会自动识别和定位。",
+                    "软件内更新：一键下载、校验、安装并重新打开。可填 Mirror酱 CDK 高速下载，也能用 GitHub 免费更新。",
+                    "修复悬浮窗显示时，云游戏无法校准小地图、手动选择小地图一直等截图、抓捕结算不识别。",
+                    "修复云游戏窗口带标签栏或黑边时，自动标记、抓捕结算和骑乘识别取错位置。",
+                    "悬浮窗的「已完成」提示移到底部，不再挡住中间的点位。")),
                 ("可能仍存在的问题", (
-                    "部分网页云玩或独占全屏可能仍无法定位。",
+                    "网页云游戏画面太小或太模糊时可能无法定位，建议浏览器按 F11 全屏。",
+                    "其他平台的云游戏仍需手动选择窗口；独占全屏可能无法定位。",
                     "抓捕结算文字、宝箱自动标记和特殊奇波提醒在特效或遮挡下仍可能漏检。")),
                 ("待实机验证", (
-                    "云游戏窗口下的手动选择小地图效果。",))):
+                    "网页云游戏下的自动标记、抓捕结算和骑乘识别。",
+                    "通过 Mirror酱 下载更新。"))):
             message.insert("end", heading + "\n", "heading")
             message.insert("end", "".join(f"• {line}\n" for line in lines) + "\n")
         message.delete("end-3c", "end-1c")  # 去掉最后一节后多余的空行
@@ -2406,6 +2416,10 @@ class MapWindow:
         Pill(actions, close, "知道了", compact=True).pack(side="right")
         Pill(actions, lambda: (close(), self.start_tour()), "新手提示", compact=True).pack(side="right", padx=px(4))
         self.place_announcement()
+
+    def color_announcement(self):
+        self.announcement_text.tag_configure("group", foreground=C.ACCENT)
+        self.announcement_text.tag_configure("group_hint", foreground=C.MUTED)
 
     def place_announcement(self):
         card = self.announcement_card
@@ -2480,29 +2494,11 @@ class MapWindow:
             if perf_counter() < deadline:
                 self.startup_guard_timer = self.root.after(30, guard)
         guard()
-        self.update_timer = self.root.after(8000, self.start_update_check)
+        self.update_timer = self.root.after(8000, self.update_card.startup)
 
-    def start_update_check(self):
-        def check():
-            from .update import is_newer, latest_release
-            try:
-                release = latest_release()
-            except Exception:  # noqa: BLE001 — 没网或 GitHub 不可用时静默跳过
-                logging.info("检查新版本失败", exc_info=True)
-                return
-            if is_newer(release["tag"]):
-                self.update_events.put(release)
-
-        Thread(target=check, daemon=True, name="检查新版本").start()
-
-    def poll_update(self):
-        try:
-            release = self.update_events.get_nowait()
-        except Exception:  # noqa: BLE001 — 队列为空
-            return
-        self.update_page = release["page"]
-        self.update_link.configure(text=f"🆕 有新版本 {release['tag']}，点此下载")
-        self.update_link.pack(side="right", padx=(0, 6))
+    def show_update_link(self, text):
+        self.update_link.configure(text=text)
+        self.update_link.pack(side="right", padx=(0, 6), before=self.status_label)
 
     def show_loading(self, text):
         """地图中央的加载卡片：首次打开生成缓存时让人知道软件在干什么。"""
@@ -2627,6 +2623,8 @@ class MapWindow:
         self.schedule_save()
         self.scale_key = None
         self.map_cache = None
+        if getattr(self, "announcement_card", None) is not None:
+            self.color_announcement()  # 文字标签的颜色不在 recolor 的范围里
         self.marker_view = None  # 让比例尺等覆盖层按新主题重画
         self.request_draw()
 
@@ -2812,6 +2810,7 @@ class MapWindow:
 
     def close_floating_card(self, _=None):
         cards = (
+            (self.update_card.card, self.update_card.close),
             (self.game_window_card, self.close_game_window_card),
             (self.minimap_picker, self.close_minimap_picker),
             (getattr(self, "tour_card", None), self.skip_tour),
@@ -2858,6 +2857,7 @@ class MapWindow:
             self.place_announcement()
         if getattr(self, "quick_card_open", None):
             self.place_quick_card(self.quick_cards[self.quick_card_open])
+        self.update_card.place()
         if self.route_share_card is not None:
             self.place_route_share_card()
         if getattr(self, "completed_share_card", None):
@@ -3063,7 +3063,7 @@ class MapWindow:
                 button = self.add_hotkey_button(line, key, background=C.CARD_ELEVATED)
                 button.pack(side="right")
                 text(line, title, reserve=button.winfo_reqwidth()).pack(side="left")
-                text(card, variable=notice, muted=True).pack(anchor="w")
+                self.show_when_filled(text(card, variable=notice, muted=True), notice, line)
             text(card, "主窗口里选中点位后按空格也能标记完成", muted=True).pack(anchor="w", pady=(6, 0))
             self.add_auto_done_button(card, C.CARD_ELEVATED).pack(anchor="w", pady=(6, 0))
             tk.Frame(card, height=1, bg=C.BORDER).pack(fill="x", pady=(px(10), px(6)))
@@ -3077,6 +3077,19 @@ class MapWindow:
             Pill(line, done(self.reset_minimap_calibration), "恢复自动识别", compact=True,
                  background=C.CARD_ELEVATED).pack(side="left", padx=px(4))
         return card
+
+    @staticmethod
+    def show_when_filled(label, variable, after):
+        """没有提示文字时不占一行空白。"""
+        def update(*_):
+            if variable.get():
+                label.pack(anchor="w", after=after)
+            else:
+                label.pack_forget()
+
+        trace = variable.trace_add("write", update)
+        label.bind("<Destroy>", lambda _: variable.trace_remove("write", trace))
+        update()
 
     def open_overlay_card(self):
         """只打开设置卡片（不再顺手切换开关）；卡片开着时悬浮窗作为预览一直显示。"""
@@ -4099,7 +4112,7 @@ class MapWindow:
         self.game_window_title = self.floating_header(card, "选择游戏窗口", self.close_game_window_card)
         header = self.game_window_header = tk.Frame(card, bg=C.CARD_ELEVATED)
         header.pack(fill="x")
-        self.game_window_hint = tk.Label(header, text="未识别到游戏时，请选择游戏或云游戏窗口，软件会记住该窗口。",
+        self.game_window_hint = tk.Label(header, text="客户端和官方网页云游戏会自动识别。没识别到时在这里选窗口，软件会记住。",
                                         bg=C.CARD_ELEVATED, fg=C.MUTED, font=(family, 9), justify="left")
         self.game_window_hint.pack(anchor="w")
         footer = self.game_window_footer = tk.Frame(card, bg=C.CARD_ELEVATED)
@@ -4110,6 +4123,9 @@ class MapWindow:
             self.game_window_auto.pack(side="left", padx=4)
         self.game_window_toggle = Pill(footer, self.toggle_other_game_windows, "显示其他窗口", compact=True)
         self.game_window_toggle.pack(side="right")
+        web = Pill(footer, lambda: webbrowser.open(CLOUD_GAME_URL), "打开网页云游戏", compact=True)
+        web.tip = "官方网页版「云·蓝色星原」，打开后会自动识别，不用在这里选"
+        web.pack(side="right", padx=4)
         rows, scrollbar = self.scroll_canvas(card)
         self.game_window_rows = rows
         scrollbar.pack(side="right", fill="y")
@@ -4165,7 +4181,7 @@ class MapWindow:
         if not sections[0][1]:
             rows_height += widgets.px(48)
         chrome = (self.game_window_title.master.winfo_reqheight() + self.game_window_header.winfo_reqheight()
-                  + self.game_window_footer.winfo_reqheight() + px(28))
+                  + self.game_window_footer.winfo_reqheight() + px(44))
         limit = max(chrome + widgets.px(48), round(self.canvas.winfo_height() * .6))
         height = max(1, min(chrome + rows_height, limit, self.canvas.winfo_height() - 16))
         card.place(relx=.5, y=8, anchor="n", width=width, height=height)
@@ -4485,7 +4501,7 @@ class MapWindow:
                 self.refresh_routes_ui()
             self.poll_overlay(now)
             self.poll_lan(now)
-            self.poll_update()
+            self.update_card.poll()
             self.poll_migration()
             if (self.migration_card is not None and not self.migration_card_manual
                     and self.store.has_progress()):
@@ -5236,6 +5252,7 @@ class MapWindow:
                   "zoom": round(self.zoom, 4), "region": self.choice, "last_region": self.region})
         except OSError:
             logging.exception("保存设置失败")
+        self.closed = True
         self.worker.stop.set()
         self.worker.cancel_asset_download()
         self.root.destroy()

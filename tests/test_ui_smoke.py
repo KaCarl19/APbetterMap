@@ -237,6 +237,43 @@ class UISmokeTests(unittest.TestCase):
         window.undo_catch()
         self.assertFalse(window.sweep.today_catches())
 
+    def test_update_card_download_flow(self):
+        window, card = self.win, self.win.update_card
+        info = {"tag": "v99.0.0", "page": "https://github.com/x", "notes": "**v99.0.0 更新**\n- 新内容", "problem": "",
+                "mirror": None, "github": {"url": "https://github.com/x", "sha256": "0" * 64, "size": 1}}
+        card.kind = "zip"
+        with patch.object(card, "run") as run:
+            card.startup()
+            self.assertEqual(card.state, "checking")
+            card.events.put(("checked", (info, True)))
+            card.poll()
+            self.assertIn("v99.0.0", window.update_link.cget("text"))
+            card.open()
+            self.assertIn("新内容", card.notes.get("1.0", "end"))
+            self.assertFalse(self.pills(card.card, "Mirror酱高速更新"))
+            self.click(card.card, "从 GitHub 更新")
+            self.assertEqual((card.state, run.call_args.args[2]), ("downloading", "github"))
+            card.events.put(("failed", "下载失败"))
+            card.poll()
+            self.assertEqual(card.message_label.cget("text"), "下载失败")
+            card.entry.insert(0, " my-cdk ")
+            self.click(card.card, "保存")
+            self.assertEqual(card.cdk, "my-cdk")
+            self.assertNotIn("my-cdk", config.PATH.read_text("utf-8"))
+            self.assertEqual(run.call_args.args[2], "my-cdk")  # 保存后马上用新 CDK 检查
+            info["mirror"] = info["github"]
+            card.auto = True
+            card.events.put(("checked", (info, True)))
+            card.poll()
+            self.assertEqual((card.state, run.call_args.args[2]), ("downloading", "mirror"))
+            card.events.put(("ready", Path("new.exe")))
+            card.poll()
+            self.assertTrue(self.pills(card.card, "安装并重启"))
+        with patch.object(ui, "dark_title"):
+            window.toggle_theme()
+        self.assertEqual(window.close_floating_card(), "break")
+        self.assertIsNone(card.card)
+
     def destroy(self):
         if not self.closed:
             self.root.destroy()

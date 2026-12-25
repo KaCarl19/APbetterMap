@@ -46,6 +46,7 @@ class WindowPickerTests(unittest.TestCase):
             self.assertEqual([row[0] for row in likely], [1])
             self.assertEqual([row[0] for row in other], [2, 9])
             self.assertIsNone(capture.find_game())
+            self.assertEqual(capture.find_cloud_page(), 1)
             self.assertEqual(capture.find_game(PREFERENCE), 1)
         with mock_windows({2: WINDOWS[2]}):
             self.assertEqual(capture.find_game(PREFERENCE), 2)

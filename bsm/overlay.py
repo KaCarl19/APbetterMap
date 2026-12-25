@@ -356,9 +356,12 @@ class OverlayWindow:
     def draw_toast(self, now, width, height):
         canvas = self.canvas
         if self.toast and now < self.toast[1]:
-            canvas.coords(self.toast_text, width / 2, height / 2)
             canvas.itemconfigure(self.toast_text, text=self.toast[0], width=width - 24,
                                  fill=C.TEXT, state="normal")
+            canvas.coords(self.toast_text, width / 2, height / 2)
+            left, top, right, bottom = canvas.bbox(self.toast_text)
+            # 贴着底边：放中间会挡住角色周围的图标（玩家反馈 #23）。
+            canvas.move(self.toast_text, 0, height - 10 - bottom)
             left, top, right, bottom = canvas.bbox(self.toast_text)
             canvas.coords(self.toast_bg, left - 6, top - 4, right + 6, bottom + 4)
             canvas.itemconfigure(self.toast_bg, fill=C.PANEL, state="normal")

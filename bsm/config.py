@@ -128,6 +128,14 @@ def save_manual_minimap(size, circle):
         return settings["manual_minimap"]
 
 
+def save_values(**values):
+    """只改几个设置项（例如 Mirror酱 CDK），其余保持磁盘上的原样；值为 None 时删除。"""
+    with _SAVE_LOCK:
+        settings = _read_existing()
+        settings.update(values)
+        _write({key: value for key, value in settings.items() if value is not None or key not in values})
+
+
 def _write(settings):
     temporary = PATH.with_name(f"config.{os.getpid()}.tmp")
     try:

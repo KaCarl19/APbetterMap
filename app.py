@@ -144,10 +144,10 @@ class LiveWorker:
         if capture.client_key is None or not capture.foreground_now():
             return
         self.minimap_shot.clear()
-        frame = capture.grab_client()
+        frame = capture.grab_client(mask_overlay=True)
         size = capture.client_size()
         if frame is None or size is None:
-            self.minimap_shot.set()  # 被悬浮窗挡住或刚切走：下一轮再试
+            self.minimap_shot.set()  # 刚切走或抓屏失败：下一轮再试
             return
         self.events.put(("minimap_shot", (size, frame)))
 
@@ -422,6 +422,7 @@ class LiveWorker:
         next_kibo_sample = 0
         kibo_enabled = None
         capture_health = capture_api.CaptureHealth()
+        announced_cloud = None
         while not self.stop.is_set():
             refreshed = self.reload_requested()
             if refreshed:
@@ -529,6 +530,10 @@ class LiveWorker:
                 kibo_monitor.reset()
                 next_kibo_sample = 0
                 kibo_sample = None
+            auto_cloud = getattr(capture, "auto_cloud", None)
+            if isinstance(auto_cloud, int) and auto_cloud != announced_cloud:
+                self.events.put(("tracking_notice", "已识别到网页云游戏，请保持小地图可见"))
+            announced_cloud = auto_cloud
             if snapshot != previous_window:
                 previous_window = snapshot
                 self.events.put(("roi", snapshot))
@@ -623,7 +628,8 @@ class LiveWorker:
                                    "monitor": diagnostic_key[3] if diagnostic_key and len(diagnostic_key) > 3 else None,
                                    "prior": prior_circle(*client) if client else None}
             prior = client_metadata["prior"]
-            window_metadata = getattr(game_window, "diagnostics", None)
+            window_metadata = (getattr(game_window, "diagnostics", None)
+                               or getattr(capture, "cloud_diagnostics", None))
             metadata = {**client_metadata, **(window_metadata if isinstance(window_metadata, dict) else {}),
                  "game_not_found": capture_state == "未找到游戏",
                  "dpi_awareness_result": capture_api.DPI_AWARENESS_RESULT,
@@ -727,6 +733,11 @@ class SweepSampler:
             self.ocr_notice = notice
             self.events.put(("ocr_capability", notice))
 
+    def game_rect(self, client):
+        """游戏画面在窗口里的位置；网页云游戏要去掉标签栏、黑边，否则结算和按钮的取图位置全偏。"""
+        rect = self.capture.game_rect(client) if isinstance(self.capture, Capture) else None
+        return rect or (0, 0, *client[2:])
+
     def sample_auto(self, now, snapshot, fix, generation, options):
         enabled, overlay_rect = options
         hwnd, client, _ = snapshot
@@ -746,10 +757,11 @@ class SweepSampler:
             self.auto_start_fix = None
             if self.auto.pending_puzzle is None:
                 return
-        size = client[2:]
+        gx, gy, *size = self.game_rect(client)
         if now >= self.next_exp:
             self.next_exp = now + EXP_INTERVAL
-            exp = exp_popup_region(*size)
+            ex, ey, *exp_size = exp_popup_region(*size)
+            exp = gx + ex, gy + ey, *exp_size
             exp_screen = exp[0] + client[0], exp[1] + client[1], *exp[2:]
             crop = (None if overlay_rect is not None and intersects_roi(overlay_rect, exp_screen, margin=0)
                     else self.capture.grab_client(region=exp))
@@ -770,7 +782,8 @@ class SweepSampler:
                     self.auto_start_fix = self.auto_fix[1]
         if fresh and now >= self.next_pickup:
             self.next_pickup = now + TOAST_INTERVAL
-            left = pickup_region(*size)
+            px, py, *pickup_size = pickup_region(*size)
+            left = gx + px, gy + py, *pickup_size
             left_screen = left[0] + client[0], left[1] + client[1], *left[2:]
             if overlay_rect is not None and intersects_roi(overlay_rect, left_screen, margin=0):
                 return
@@ -805,7 +818,7 @@ class SweepSampler:
             view = self.capture.grab_client(region=tuple(viewport))
             state = detect_mobile_mount_state(view)
             if state is None and view is not None:
-                state = detect_mount_state(view)
+                state = self.read_pc_mount(viewport[2:], viewport[:2])  # 官方网页版也可能是电脑版界面
         else:
             state = self.read_pc_mount(client[2:])
         if state is None:
@@ -815,10 +828,10 @@ class SweepSampler:
             self.mount_reported = mounted
             self.events.put(("mount_state", (generation, mounted)))
 
-    def read_pc_mount(self, size):
+    def read_pc_mount(self, size, origin=(0, 0)):
         """电脑版：先认右侧文字（退出骑乘 / Space = 骑乘，开启骑乘轮盘 = 步行），认不出再看技能栏形状。"""
-        x, y, _, _ = region = mount_text_region(*size)
-        view = self.capture.grab_client(region=region)
+        x, y, width, height = mount_text_region(*size)
+        view = self.capture.grab_client(region=(origin[0] + x, origin[1] + y, width, height))
         if not isinstance(view, np.ndarray) or view.ndim != 3:
             return None
         if not self.ocr.unavailable:
@@ -874,7 +887,7 @@ class SweepSampler:
         if now - anchor_time > 30:
             return
         self.next_catch = now + .6
-        frame = self.capture.grab_client()
+        frame = self.capture.grab_client(region=self.game_rect(client), mask_overlay=True)
         if frame is None:
             return
         result = analyze_catch_frame(frame, self.ocr.recognize, enhance=True)
@@ -991,7 +1004,14 @@ def bring_existing_window_to_front():
 def main():
     parser = argparse.ArgumentParser(description="蓝原更好的地图 APbetterMap")
     parser.add_argument("--selftest", type=Path, metavar="截图目录", help="离线跟踪截图")
+    parser.add_argument("--apply-update", type=Path, metavar="安装目录", help=argparse.SUPPRESS)
+    parser.add_argument("--wait-pid", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--no-open", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.apply_update:
+        from bsm.updater import apply_update
+        apply_update(args.apply_update, args.wait_pid, reopen=not args.no_open, show_error=show_update_error)
+        return
     if args.selftest:
         cv2.setNumThreads(2)
         selftest(args.selftest)
@@ -1008,6 +1028,13 @@ def show_startup_error(error):
     ctypes.windll.user32.MessageBoxW(
         None, f"蓝原更好的地图启动失败：{error}，详见 logs\\bsm.log",
         "蓝原更好的地图", 0x10)
+
+
+def show_update_error(error):
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(
+        None, f"更新没有完成，已保留原来的版本：{error}\n可以到发布页手动下载新版。",
+        "蓝原更好的地图", 0x30)
 
 
 def acquire_instance_mutex(kernel):
@@ -1028,7 +1055,7 @@ def run_window():
         kernel.CloseHandle(w.HANDLE(_mutex))
         bring_existing_window_to_front()
         return
-    startup_error = None
+    startup_error = window = None
     try:
         with TemporaryFile(dir=ROOT):
             pass
@@ -1080,6 +1107,11 @@ def run_window():
         hotkey.stop()
         done_hotkey.stop()
         kernel.CloseHandle(w.HANDLE(_mutex))
+    # 已下载好的更新：进度已保存、互斥锁已释放，交给安装包 / 新版程序接手。
+    card = window.update_card
+    if window.closed and card.ready:
+        from bsm.updater import launch
+        launch(card.ready, card.kind, reopen=card.reopen)
 
 
 if __name__ == "__main__":
