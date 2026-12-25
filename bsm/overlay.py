@@ -20,6 +20,9 @@ from .theme import C
 TRANSPARENT, TOPMOST, TOOLWINDOW, LAYERED, NOACTIVATE = 0x20, 0x8, 0x80, 0x80000, 0x08000000
 NO_ACTIVATE_POS = 0x0010 | 0x0200  # SWP_NOACTIVATE | SWP_NOOWNERZORDER
 WARNING = "悬浮窗挡住了游戏小地图，请挪开或开启「对截屏隐身」"
+AUTO_HIDE_DELAY = 0.50
+AUTO_HIDE_SEARCH_MISSES = 3
+AUTO_HIDE_SEARCH_FALLBACK = 6.0
 
 
 def draw_lines(image, strokes, center, zoom, width, height):
@@ -132,6 +135,9 @@ class OverlayWindow:
         self.toast = None
         self.hotkey_hint_until = 0
         self.shown_game = None
+        self.unreadable_since = self.searching_since = None
+        self.search_misses = 0
+        self.auto_hidden = False
 
     def create(self):
         window = self.window = tk.Toplevel(self.master, takefocus=False)
@@ -242,13 +248,33 @@ class OverlayWindow:
             self.apply_style()
         self.changed()
 
-    def hide(self):
+    def hide(self, *, keep_game=False):
         if self.shown:
             capture.show_window(self.hwnd, 0)
             self.shown = False
-            self.shown_game = None
+            if not keep_game:
+                self.shown_game = None
         self.drag = None
         self.wheel_delta = 0
+
+    def set_tracking_state(self, state, now, search_misses=0):
+        if state == "正在校准小地图":
+            return
+        if state == "小地图不可见":
+            if self.unreadable_since is None:
+                self.unreadable_since = now
+            self.searching_since = None
+            self.search_misses = 0
+            return
+        if state == "搜索中":
+            self.unreadable_since = None
+            if self.searching_since is None:
+                self.searching_since = now
+            self.search_misses = max(0, int(search_misses or 0))
+            return
+        self.unreadable_since = self.searching_since = None
+        self.search_misses = 0
+        self.auto_hidden = False
 
     def edit_input(self, now):
         steps = int(self.wheel_delta / 120)
@@ -293,6 +319,9 @@ class OverlayWindow:
         self.client = capture.window_client(hwnd) if hwnd and self.settings["enabled"] else None
         if self.failed or not self.client:
             self.overlap = False
+            self.unreadable_since = self.searching_since = None
+            self.search_misses = 0
+            self.auto_hidden = False
             self.hide()
             return
         self.work_area = monitor_work_area(hwnd)
@@ -323,6 +352,23 @@ class OverlayWindow:
         self.overlap = intersects_roi(rect, roi) and (not cfg["exclude_capture"] or self.affinity_error)
         if not show:
             return
+        should_auto_hide = False
+        if (not self.editing and not self.preview and not self.overlap
+                and cfg.get("hide_when_unreadable", True)):
+            if self.unreadable_since is not None:
+                should_auto_hide = (not self.shown or self.auto_hidden
+                                    or now - self.unreadable_since >= AUTO_HIDE_DELAY)
+            elif self.searching_since is not None:
+                should_auto_hide = (
+                    self.auto_hidden
+                    or self.search_misses >= AUTO_HIDE_SEARCH_MISSES
+                    or now - self.searching_since >= AUTO_HIDE_SEARCH_FALLBACK
+                )
+        if should_auto_hide:
+            self.auto_hidden = True
+            self.hide(keep_game=True)
+            return
+        self.auto_hidden = False
         self.apply_opacity()
         if rect != self.rect or not self.shown:
             if self.rect is None or rect[2:] != self.rect[2:]:
